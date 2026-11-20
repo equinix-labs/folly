@@ -6,7 +6,7 @@ This file tracks the plan, the Prism behavior that the design relies on, and ope
 
 | Phase | Work | Done when |
 |---|---|---|
-| 0. Spike (`spike/`) | Run Prism as a library on `fabricv4` and `accesstokenv1`. Check the points under "Prism behavior that Folly relies on". | Each point has a written answer. |
+| 0. Prism check (done) | Run Prism as a library on `fabricv4` and `accesstokenv1`. Record the behavior that the design relies on. | `test/prism-behavior.test.ts` passes. |
 | 1. Spec store | `folly sync`, lockfile, offline start. | A cold start loads the specs without network access. |
 | 2. Gateway | Router, one Prism instance per spec, Prism validation. | Any catalog endpoint returns a valid generated response. |
 | 3. Scenario engine | Load the flows, build the state machine, apply the supported criteria, loops (count and time), outputs, and the `auth` binding. | `authenticate` and `cloudRouterLifecycle` run as two scenarios, and the token call can come at any time. |
@@ -18,7 +18,7 @@ Self-test option: Redocly Respect runs an Arazzo workflow as a client. Folly can
 
 ## Prism behavior that Folly relies on
 
-The scripts in `spike/` check each point (`prism-spike.mjs`, `validate-output-spike.mjs`, `security-spike.mjs`).
+`test/prism-behavior.test.ts` checks each point. It reads `specs/fabricv4.yaml` and `specs/accesstokenv1.yaml` and skips when they are absent. `folly sync` (phase 1) will write these files. Until then, copy them from the catalog by hand. `src/prism.ts` wraps Prism for Folly.
 
 | Topic | Behavior |
 |---|---|
