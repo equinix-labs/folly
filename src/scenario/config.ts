@@ -12,7 +12,11 @@ export interface ScenarioConfig {
   /** The name of the scenario that issues the tokens for this scenario. */
   auth?: string;
   inputs: Record<string, unknown>;
-  outcome: 'success';
+  outcome: 'success' | 'failure';
+  /** For a failure outcome: the step (`<workflowId>.<stepId>`) that fails. */
+  failAt?: string;
+  /** For a failure outcome: the status code of the failure response. */
+  failWith?: number;
   loops: Record<string, LoopConfig>;
 }
 
@@ -58,7 +62,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
       problems.push(`${where}: must be a mapping`);
       continue;
     }
-    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'loops']);
+    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'failAt', 'failWith', 'loops']);
     const str = (k: string) => (typeof s[k] === 'string' && s[k] !== '' ? (s[k] as string) : undefined);
     const name = str('name');
     const flow = str('flow');
@@ -70,7 +74,13 @@ export function parseConfig(text: string, file: string): FollyConfig {
     if (!workflow) problems.push(`${where}: "workflow" is required`);
 
     const outcome = s.outcome ?? 'success';
-    if (outcome !== 'success') problems.push(`${where}: outcome "${String(outcome)}" is not supported yet. Folly supports "success".`);
+    if (outcome !== 'success' && outcome !== 'failure') problems.push(`${where}: outcome must be "success" or "failure"`);
+    const failAt = str('failAt');
+    if (s.failAt !== undefined && failAt === undefined) problems.push(`${where}: "failAt" must be a step name such as provisionCloudRouter.createRouter`);
+    if (s.failWith !== undefined && !(typeof s.failWith === 'number' && Number.isInteger(s.failWith) && s.failWith >= 400 && s.failWith <= 599)) {
+      problems.push(`${where}: "failWith" must be a status code from 400 to 599`);
+    }
+    if (outcome !== 'failure' && (s.failAt !== undefined || s.failWith !== undefined)) problems.push(`${where}: "failAt" and "failWith" need "outcome: failure"`);
 
     const loops: Record<string, LoopConfig> = {};
     if (s.loops !== undefined && !isObj(s.loops)) problems.push(`${where}.loops: must be a mapping`);
@@ -96,7 +106,9 @@ export function parseConfig(text: string, file: string): FollyConfig {
         workflow,
         ...(str('auth') ? { auth: str('auth') as string } : {}),
         inputs: isObj(s.inputs) ? s.inputs : {},
-        outcome: 'success',
+        outcome: outcome === 'failure' ? 'failure' : 'success',
+        ...(failAt ? { failAt } : {}),
+        ...(typeof s.failWith === 'number' ? { failWith: s.failWith } : {}),
         loops,
       });
     }

@@ -6,7 +6,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { Gateway } from '../src/gateway.js';
 import type { GatewayRequest, GatewayResponse } from '../src/gateway.js';
 import { LOCK_FILE, loadSpecStore } from '../src/spec-store.js';
-import { loadConfig } from '../src/scenario/config.js';
+import { loadConfig, parseConfig } from '../src/scenario/config.js';
 
 const haveCatalog = existsSync(join('specs', LOCK_FILE));
 
@@ -93,5 +93,88 @@ describe.skipIf(!haveCatalog)('cloudRouterLifecycle on the catalog specs', () =>
     // the workflow has finished
     expect((await send(router(id))).status).toBe(422);
     expect(warnings.filter((w) => !w.includes('has finished'))).toEqual([]);
+  });
+});
+
+describe.skipIf(!haveCatalog)('failure outcomes of cloudRouterLifecycle on the catalog specs', () => {
+  const routerId = '201b7346-a9eb-42fe-ae7a-08148c71928d';
+  const createBody = {
+    type: 'XF_ROUTER',
+    name: 'test-router',
+    location: { metroCode: 'AM' },
+    package: { code: 'LAB' },
+    project: { projectId: '44f4c4f8-2f39-494e-838c-d8e640591be5' },
+    notifications: [{ type: 'ALL', emails: ['test@example.com'] }],
+  };
+  const json = { 'content-type': 'application/json' };
+
+  // Every step of the workflow, in order. `failure` is the default failure status of the operation.
+  const steps: Array<{ key: string; failure: number; request: (auth: Record<string, string>) => GatewayRequest; ok: number }> = [
+    { key: 'provisionCloudRouter.createRouter', failure: 400, ok: 200, request: (a) => ({ method: 'POST', path: '/fabric/v4/routers', headers: { ...a, ...json }, body: createBody }) },
+    { key: 'provisionCloudRouter.waitProvisioned', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    { key: 'provisionCloudRouter.readRouter', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    { key: 'updateCloudRouterName.waitReady', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    {
+      key: 'updateCloudRouterName.patchName',
+      failure: 400,
+      ok: 200,
+      request: (a) => ({ method: 'PATCH', path: `/fabric/v4/routers/${routerId}`, headers: { ...a, 'content-type': 'application/json-patch+json' }, body: [{ op: 'replace', path: '/name', value: 'renamed' }] }),
+    },
+    { key: 'updateCloudRouterName.waitUpdated', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    { key: 'updateCloudRouterName.readRouter', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    { key: 'deprovisionCloudRouter.deleteRouter', failure: 400, ok: 204, request: (a) => ({ method: 'DELETE', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    { key: 'deprovisionCloudRouter.waitDeprovisioned', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+  ];
+
+  const config = (failAt: string) => `
+scenarios:
+  - name: auth
+    flow: ../flows/common/authenticate.arazzo.yaml
+    workflow: authenticate
+  - name: cloud-router
+    flow: ../flows/fabric-cloud-router.arazzo.yaml
+    workflow: cloudRouterLifecycle
+    auth: auth
+    outcome: failure
+    failAt: ${failAt}
+    loops:
+      provisionCloudRouter.waitProvisioned: { iterations: 0 }
+      updateCloudRouterName.waitReady: { iterations: 0 }
+      updateCloudRouterName.waitUpdated: { iterations: 0 }
+      deprovisionCloudRouter.waitDeprovisioned: { iterations: 0 }
+`;
+
+  it.each(steps.map((s, i) => [s.key, i] as const))('fails at %s', async (key, index) => {
+    const { specs } = await loadSpecStore('specs');
+    const needed = specs.filter((s) => s.name === 'fabricv4' || s.name === 'accesstokenv1');
+    const gateway = await Gateway.create(needed, () => {}, { config: parseConfig(config(key), `${process.cwd()}/examples/failure.yaml`) });
+    const send = (r: GatewayRequest) => gateway.handle(r);
+
+    const tokenRes = await send({
+      method: 'POST',
+      path: '/oauth2/v1/token',
+      headers: json,
+      body: { grant_type: 'client_credentials', client_id: 'id', client_secret: 'secret' },
+    });
+    const auth = { authorization: `Bearer ${(JSON.parse(tokenRes.body as string) as { access_token: string }).access_token}` };
+
+    // the steps before the failing step succeed
+    for (const before of steps.slice(0, index)) expect((await send(before.request(auth))).status, before.key).toBe(before.ok);
+
+    // the failing step fails with the status of the operation, and keeps failing
+    const step = steps[index] as (typeof steps)[number];
+    for (let i = 0; i < 2; i++) {
+      const res = await send(step.request(auth));
+      expect(res.status).toBe(step.failure);
+      expect(JSON.parse(res.body as string)).toEqual(expect.arrayContaining([expect.objectContaining({ errorCode: expect.stringMatching(/^EQ-\d{7}$/) })]));
+    }
+
+    // The scenario did not move on. The next step needs another operation, so it gets a 422.
+    // When the next step calls the same operation, the client gets the failure again.
+    const after = steps[index + 1];
+    if (after) {
+      const same = after.request(auth).method === step.request(auth).method;
+      expect((await send(after.request(auth))).status).toBe(same ? step.failure : 422);
+    }
   });
 });

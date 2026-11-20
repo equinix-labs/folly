@@ -10,12 +10,12 @@ const specs = [
   { name: 'auth', path: 'test/fixtures/auth.yaml', url: 'https://example.test/auth/openapi.yaml' },
 ];
 
-const jobConfig = (loops: string, extraJob = '') => `
+const jobConfig = (loops: string, extraJob = '', extraAuth = '') => `
 scenarios:
   - name: auth
     flow: ../jobs.arazzo.yaml
     workflow: authenticate
-  - name: job
+${extraAuth}  - name: job
     flow: ../jobs.arazzo.yaml
     workflow: runJob
     auth: auth
@@ -153,6 +153,78 @@ describe('the token scenario', () => {
   });
 });
 
+describe('failure outcomes', () => {
+  const failing = (at: string, extra = '', loops = '      {}') => jobConfig(loops, `    outcome: failure\n    failAt: ${at}\n${extra}`);
+
+  it('fails the chosen step with the first documented 4xx status, each time, and does not move on', async () => {
+    const s = await start(failing('runJob.createJob'));
+    const t = await s.token();
+    for (let i = 0; i < 2; i++) {
+      const res = await s.create(t);
+      expect(res.status).toBe(400);
+      expect(s.body(res)).toEqual({ code: 'JOB-1', message: 'Invalid job' }); // the example of the documented 400
+    }
+    const next = await s.get(t, '5e2d2f55-3cf6-4e43-9d6f-0bbf4c7d1d11');
+    expect(next.status).toBe(422); // the scenario still expects createJob
+    expect(s.body(next).detail).toContain('expects createJob');
+  });
+
+  it('lets the steps before the failing step succeed, and skips 401 and 403 in the default status', async () => {
+    const s = await start(failing('runJob.pollJob'));
+    const t = await s.token();
+    const id = s.body(await s.create(t)).id as string;
+    const res = await s.get(t, id);
+    expect(res.status).toBe(404); // the operation documents 200, 401, and 404
+    expect(s.body(res)).toEqual({ code: 'JOB-404', message: 'Not found' });
+    expect((await s.get(t, id)).status).toBe(404);
+  });
+
+  it('fails a step after a loop, and still needs the loop of the steps before it', async () => {
+    const s = await start(failing('runJob.readJob', '', ITER(1)));
+    const t = await s.token();
+    const id = s.body(await s.create(t)).id as string;
+    expect([s.body(await s.get(t, id)).state, s.body(await s.get(t, id)).state]).toEqual(['PENDING', 'DONE']);
+    expect((await s.get(t, id)).status).toBe(404);
+  });
+
+  it('uses the status that failWith names', async () => {
+    const s = await start(failing('runJob.createJob', '    failWith: 401\n'));
+    const res = await s.create(await s.token());
+    expect(res.status).toBe(401);
+    expect(s.body(res)).toEqual({ code: 'JOB-401', message: 'Unauthorized' });
+  });
+
+  it('makes every call of a one-step token scenario fail, so no token exists', async () => {
+    const s = await start(jobConfig(ITER(0), '', '    outcome: failure\n'));
+    for (let i = 0; i < 2; i++) {
+      const res = await s.send({ method: 'POST', path: '/token', headers: { 'content-type': 'application/json' }, body: { client_id: 'a', client_secret: 'b' } });
+      expect(res.status).toBe(400);
+      expect(s.body(res)).toEqual({ error: 'bad' });
+    }
+    expect((await s.create('any-token')).status).toBe(401);
+  });
+
+  const fails = (yaml: string) => start(yaml).then(() => 'started', (e: Error) => e.message);
+
+  it('needs failAt when the workflow has more than one step', async () => {
+    expect(await fails(jobConfig(ITER(1), '    outcome: failure\n'))).toContain('needs "failAt"');
+  });
+
+  it('rejects a failAt that is not a step, and lists the steps', async () => {
+    const message = await fails(failing('runJob.nope'));
+    expect(message).toContain('"runJob.nope"');
+    expect(message).toContain('runJob.createJob, runJob.pollJob, runJob.readJob');
+  });
+
+  it('rejects a failWith that the operation does not document', async () => {
+    expect(await fails(failing('runJob.createJob', '    failWith: 500\n'))).toContain('does not document the status 500. It documents: 200, 400, 401');
+  });
+
+  it('needs the loops of the polling steps that the client can reach', async () => {
+    expect(await fails(failing('runJob.readJob'))).toContain('Missing: runJob.pollJob');
+  });
+});
+
 describe('scenario configuration errors', () => {
   const fails = (yaml: string) => start(yaml).then(() => 'started', (e: Error) => e.message);
 
@@ -200,10 +272,18 @@ describe('parseConfig', () => {
     ['both forms', '    loops:\n      w.s: { iterations: 1, duration: 1s }\n', /exactly one/],
     ['a negative count', '    loops:\n      w.s: { iterations: -1 }\n', /whole number/],
     ['a bad unit', '    loops:\n      w.s: { duration: 5 days }\n', /not a duration/],
-    ['a failure outcome', '    outcome: failure\n', /not supported yet/],
+    ['an outcome that is not known', '    outcome: maybe\n', /"success" or "failure"/],
+    ['failAt without a failure outcome', '    failAt: w.s\n', /need "outcome: failure"/],
+    ['failWith without a failure outcome', '    failWith: 400\n', /need "outcome: failure"/],
+    ['a failWith that is not an error status', '    outcome: failure\n    failWith: 200\n', /from 400 to 599/],
     ['an unknown key', '    colour: red\n', /unknown key "colour"/],
   ])('rejects %s', (_label, extra, message) => {
     expect(() => parseConfig(scenario(extra), file)).toThrow(message);
+  });
+
+  it('reads a failure outcome', () => {
+    const c = parseConfig(scenario('    outcome: failure\n    failAt: w.s\n    failWith: 409\n'), file);
+    expect(c.scenarios[0]).toMatchObject({ outcome: 'failure', failAt: 'w.s', failWith: 409 });
   });
 
   it('parses durations', () => {

@@ -66,6 +66,7 @@ export class ScenarioEngine {
           name: c.name,
           buildPlan: () => buildPlan(env, c.workflow, c.inputs),
           loops: c.loops,
+          ...(c.outcome === 'failure' ? { failure: { ...(c.failAt ? { key: c.failAt } : {}), ...(c.failWith ? { status: c.failWith } : {}) } } : {}),
           repeatable,
           ...(authStore ? { requireTokensFrom: authStore } : {}),
           ...(issuers.has(c.name) ? { issueTokensTo: issuers.get(c.name) as TokenStore } : {}),
@@ -74,9 +75,9 @@ export class ScenarioEngine {
           log,
         });
 
-        const missing = scenario.loopKeys.filter((k) => !(k in c.loops));
+        const missing = scenario.requiredLoopKeys.filter((k) => !(k in c.loops));
         const unknown = Object.keys(c.loops).filter((k) => !scenario.loopKeys.includes(k));
-        if (missing.length) problems.push(`scenario "${c.name}": set "loops" for every polling step. Missing: ${missing.join(', ')}`);
+        if (missing.length) problems.push(`scenario "${c.name}": set "loops" for every polling step that the client can reach. Missing: ${missing.join(', ')}`);
         if (unknown.length) problems.push(`scenario "${c.name}": "loops" names steps that are not polling steps: ${unknown.join(', ')}. Polling steps: ${scenario.loopKeys.join(', ') || 'none'}`);
 
         for (const key of scenario.owned) {

@@ -6,7 +6,7 @@ Folly is a mock API, generated from standard API specifications (currently OpenA
 
 Folly mocks the Equinix APIs. Its goal is integration tests for API clients, for example the [Equinix Terraform provider](https://github.com/equinix/terraform-provider-equinix). A test selects an Arazzo workflow and an outcome. Folly then answers the client's calls in the order that the workflow describes.
 
-> **Status:** Folly serves mock scenarios for the success outcome. Failure outcomes are planned. See [DEVELOPMENT.md](DEVELOPMENT.md) for the plan.
+> **Status:** Folly serves mock scenarios for success and failure outcomes. See [DEVELOPMENT.md](DEVELOPMENT.md) for the plan.
 
 ## Scope of the first version
 
@@ -167,15 +167,21 @@ Rules for scenarios:
   - `iterations: N`: the client receives N "keep waiting" responses and then the "done" response, and Folly counts requests only. `iterations: 0` answers "done" at once.
   - `duration: <time>` (for example `90s`): the client receives "keep waiting" responses until the time has passed, and then the "done" response. The time starts at the first request to the polling step. Folly does not predict or check how many requests arrive in that time.
     - *Tradeoff.* The clock could instead start at the request that began the change (for example the create call). That start would match a real API more closely, because a real change takes time from the create call and not from the first poll. It would also need a link between the polling step and the step that began the change, and Arazzo does not state that link. A client that polls late sees a longer wait (measured from the create call) than a real API would give, so a test that depends on the total time since the create call can pass or fail for the wrong reason. We chose the simple rule for the first version. We can add a `since: <stepId>` option later.
-- **Outcome.** `outcome: success` is the only outcome that Folly supports now. A failure outcome is planned:
+- **Outcome.** `outcome: success` is the default. `outcome: failure` makes one step fail:
 
   ```yaml
       outcome: failure
-      failAt: provisionCloudRouter.createRouter
-      failWith: 400            # optional
+      failAt: provisionCloudRouter.createRouter   # <workflowId>.<stepId>
+      failWith: 400                               # optional
   ```
 
-  `failWith` will be a status code that the operation documents. The default will be the lowest documented 4xx code other than 401 and 403, or else the lowest 5xx code. Steps before `failAt` will succeed.
+  - The steps before `failAt` succeed, with the loops that `loops` sets. The step `failAt` answers with a failure response, every time the client sends the request. The scenario does not move on, so the client cannot reach the later steps. A request for a later step gets the 422 response.
+  - `failWith` is a status code from 400 to 599 that the operation documents. If it is absent, Folly uses the lowest documented 4xx code other than 401 and 403, or else the lowest documented 5xx code. If the operation documents none of these, Folly refuses to start.
+  - The failure response is the example that the spec gives for that status. The text of the example does not always describe the real cause (see "Prism behavior" in `DEVELOPMENT.md`).
+  - `failAt` can name a polling step. The step then fails at the first request, and the loop does not run.
+  - `loops` needs entries only for the polling steps that the client can reach, which are the polling steps before `failAt`.
+  - `failAt` can be absent when the workflow has one step. A failure outcome on the token scenario makes every token call fail, so the client never gets a token. This tests how the client handles a failed login.
+  - Folly still checks the request before it sends a failure response, as for any step.
 
 ### Validation behavior
 

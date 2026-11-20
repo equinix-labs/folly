@@ -41,6 +41,8 @@ export interface ScenarioInit {
   /** Build a fresh plan. Folly calls it again when a repeatable scenario starts over. */
   buildPlan: () => PlanItem[];
   loops: Record<string, LoopConfig>;
+  /** Make the scenario fail. `key` can be left out when the workflow has one step. */
+  failure?: { key?: string; status?: number };
   repeatable: boolean;
   /** Accept only requests with a bearer token that this store issued. */
   requireTokensFrom?: TokenStore;
@@ -87,6 +89,10 @@ export class Scenario {
   readonly owned: Set<string>;
   /** Keys (`<workflowId>.<stepId>`) of the polling steps. */
   readonly loopKeys: string[];
+  /** The polling steps that the client can reach. Steps at or after the failing step are not reachable. */
+  readonly requiredLoopKeys: string[];
+  /** The step that fails and the status code of its response. */
+  readonly failure?: { key: string; status: number };
   private plan: PlanItem[];
   private pos = 0;
   private loopState = new Map<string, { count: number; startedAt: number }>();
@@ -98,6 +104,32 @@ export class Scenario {
     const steps = this.plan.filter((i): i is StepItem => i.kind === 'step');
     this.owned = new Set(steps.map((s) => `${s.specName}:${s.operation.iid}`));
     this.loopKeys = steps.filter((s) => s.step.retry).map((s) => s.key);
+    this.requiredLoopKeys = this.loopKeys;
+
+    if (init.failure) {
+      const key = init.failure.key ?? (steps.length === 1 ? (steps[0] as StepItem).key : undefined);
+      const names = steps.map((s) => s.key).join(', ');
+      if (!key) throw new ScenarioError(`The scenario "${this.name}" has outcome "failure", so it needs "failAt". Steps: ${names}`);
+      const at = steps.findIndex((s) => s.key === key);
+      if (at < 0) throw new ScenarioError(`The scenario "${this.name}": "failAt" names "${key}", and it is not a step that calls an API. Steps: ${names}`);
+      const target = steps[at] as StepItem;
+      const documented = target.operation.responses.map((r) => Number(r.code)).filter((n) => Number.isInteger(n));
+      let status = init.failure.status;
+      if (status !== undefined) {
+        if (!documented.includes(status)) {
+          throw new ScenarioError(`The scenario "${this.name}": ${target.operation.iid} does not document the status ${status}. It documents: ${documented.join(', ')}`);
+        }
+      } else {
+        status =
+          documented.filter((n) => n >= 400 && n < 500 && n !== 401 && n !== 403).sort((a, b) => a - b)[0] ??
+          documented.filter((n) => n >= 500).sort((a, b) => a - b)[0];
+        if (status === undefined) {
+          throw new ScenarioError(`The scenario "${this.name}": ${target.operation.iid} documents no failure status (a 4xx other than 401 and 403, or a 5xx). Set "failWith", or fail another step.`);
+        }
+      }
+      this.failure = { key, status };
+      this.requiredLoopKeys = steps.slice(0, at).filter((s) => s.step.retry).map((s) => s.key);
+    }
 
     if (init.issueTokensTo) {
       for (const s of steps) {
@@ -161,6 +193,39 @@ export class Scenario {
     return problemFromTemplate(UNAUTHORIZED, 'The bearer token was not issued by the token scenario.');
   }
 
+  /**
+   * Prism answers an invalid request with its own error response. Folly sends that response and
+   * does not move the scenario on. A valid request gives the Prism result.
+   */
+  private checkPrism(prism: PrismResult): { early: GatewayResponse } | { prism: Extract<PrismResult, { ok: true }> } {
+    if (!prism.ok) {
+      return {
+        early: {
+          status: prism.error.status,
+          headers: { 'content-type': 'application/problem+json', ...prism.error.headers },
+          body: JSON.stringify(prism.error.problem),
+        },
+      };
+    }
+    if (prism.validations.input.some((v) => v.severity === DiagnosticSeverity.Error)) {
+      this.init.log('warn', `scenario ${this.name}: the request does not match the spec`, prism.validations.input);
+      return { early: serialize(prism.response) };
+    }
+    return { prism };
+  }
+
+  private async fail(specName: string, request: IHttpRequest, failure: { key: string; status: number }): Promise<GatewayResponse> {
+    const checked = this.checkPrism(await this.init.host.mock(specName, request, failure.status));
+    if ('early' in checked) return checked.early;
+    const { prism } = checked;
+    if (prism.validations.output.length) {
+      // The failure response comes straight from the spec examples. Folly sends it and logs the violation, as for any example.
+      this.init.log('warn', `scenario ${this.name}: the ${failure.status} response of ${failure.key} does not match its own schema`, prism.validations.output);
+    }
+    this.init.log('info', `scenario ${this.name}: ${failure.key} -> ${failure.status} (failure)`);
+    return serialize(prism.response);
+  }
+
   async handle(specName: string, op: IHttpOperation, request: IHttpRequest): Promise<GatewayResponse> {
     if (this.finished()) {
       if (this.init.repeatable) this.reset();
@@ -180,6 +245,9 @@ export class Scenario {
     const mismatches = this.checkRequest(item, request, ctx);
     if (mismatches.length) return this.unexpected(`The request does not match the step ${item.key} of the scenario "${this.name}".`, mismatches);
 
+    // The failing step answers with a failure response each time, and the scenario does not move on.
+    if (this.failure?.key === item.key) return this.fail(specName, request, this.failure);
+
     // A polling step answers "keep waiting" until the configured count or time ends the loop.
     let waiting = false;
     if (item.step.retry) {
@@ -191,19 +259,9 @@ export class Scenario {
     const conditions = waiting ? (item.step.retry as NonNullable<Step['retry']>).criteria : item.step.success;
     const { status, sets } = constraints(conditions, ctx);
 
-    const prism = await this.init.host.mock(specName, request, status);
-    if (!prism.ok) {
-      return {
-        status: prism.error.status,
-        headers: { 'content-type': 'application/problem+json', ...prism.error.headers },
-        body: JSON.stringify(prism.error.problem),
-      };
-    }
-    // Prism answers an invalid request with its own error response. Folly keeps it and does not advance.
-    if (prism.validations.input.some((v) => v.severity === DiagnosticSeverity.Error)) {
-      this.init.log('warn', `scenario ${this.name}: the request does not match the spec`, prism.validations.input);
-      return serialize(prism.response);
-    }
+    const checked = this.checkPrism(await this.init.host.mock(specName, request, status));
+    if ('early' in checked) return checked.early;
+    const { prism } = checked;
 
     let body: unknown = structuredClone(prism.response.body);
     if (sets.length && (typeof body !== 'object' || body === null)) body = {};
