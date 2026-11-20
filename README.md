@@ -17,7 +17,7 @@ Folly mocks the Equinix APIs. Its goal is integration tests for API clients, for
 | Success and failure outcomes | A 418 response for mismatches |
 | Loop control (a count of polls, or a time, before the loop ends) | Parallel sessions |
 | Token flow as its own scenario (`client_credentials`) | STS token exchange |
-| Prism request and response validation, Prism failure behavior | Specs other than OpenAPI |
+| Prism request and response validation, Prism failure behavior | Specs other than OpenAPI 3.x (Swagger 2, AsyncAPI) |
 
 Folly does not invent new failure modes. When a request or response does not match the spec, Folly uses the behavior and the error templates of Prism. See "Validation behavior".
 
@@ -25,7 +25,7 @@ Folly does not invent new failure modes. When a request or response does not mat
 
 ### API catalog
 
-`https://docs.equinix.com/.well-known/api-catalog` is an RFC 9727 linkset (`application/linkset+json`). Each API has one `service-desc` link to an OpenAPI YAML file, for example `https://docs.equinix.com/api-catalog/fabricv4/openapi.yaml` (OpenAPI 3.0.3, 2.8 MB, server `https://api.equinix.com`). The catalog does not list any Arazzo documents.
+`https://docs.equinix.com/.well-known/api-catalog` is an RFC 9727 linkset (`application/linkset+json`). Each API has one `service-desc` link to an OpenAPI YAML file, for example `https://docs.equinix.com/api-catalog/fabricv4/openapi.yaml` (OpenAPI 3.0.3, 2.8 MB, server `https://api.equinix.com`). The catalog does not list any Arazzo documents. Most linked descriptions are OpenAPI 3.x files. Some are Swagger 2.0 files, and one entry (`emgv1`) is an AsyncAPI file. Folly supports OpenAPI 3.x only, so `folly sync` skips the other kinds and logs each skip. Arazzo does not list Swagger 2 as a source, and teams should move their APIs to OpenAPI 3.
 
 ### Arazzo documents
 
@@ -83,11 +83,21 @@ Check the files with `redocly lint`. It validates the Arazzo structure only.
 
 ### Components
 
-1. **Spec store and `folly sync`.** `folly sync` reads the catalog, downloads each `service-desc` file to `specs/`, and writes a lockfile with URLs and SHA-256 checksums. Folly starts from `specs/` and needs no network.
+1. **Spec store and `folly sync`.** `folly sync` reads the catalog, downloads each `service-desc` file to `specs/`, and writes `specs/folly-specs.lock.json` with the URL and the SHA-256 checksum of each file. Folly starts from `specs/` and needs no network. If any download or check fails, `folly sync` changes nothing on disk.
 2. **Router.** Folly matches the request method and path to the `servers` and `paths` of the loaded specs. If two specs match the same path, Folly refuses to start.
 3. **Prism.** Folly uses `@stoplight/prism-http` as a library, with one instance per spec. Prism validates the request, builds a mock response, and validates the response. Folly does not write its own validator.
 4. **Scenario engine.** It loads the Arazzo workflow and builds a state machine. See the next section.
 5. **Response builder.** It starts from the Prism mock body for the chosen status code. It then sets the fields that the step criteria require (for example `state`), and it keeps values consistent across steps (for example `uuid`). Prism validates the final body.
+
+### Spec commands
+
+```
+folly sync [--out specs] [--catalog <url>] [--only fabricv4,accesstokenv1]
+folly check [--out specs]
+```
+
+- `sync` downloads the specs. `--only` limits it to the named APIs.
+- `check` compares the files in the spec directory with the lock file. It uses no network. It fails if a file is missing or changed.
 
 ### How Folly reads an Arazzo workflow
 
