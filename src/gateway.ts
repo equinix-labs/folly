@@ -1,11 +1,27 @@
 import { NO_PATH_MATCHED_ERROR, ProblemJsonError } from '@stoplight/prism-http';
-import { createPrism, loadOperations } from './prism.js';
+import { lowerCaseKeys, serialize } from './http-response.js';
+import type { GatewayResponse } from './http-response.js';
+import type { LogFn } from './log.js';
+import { createPrism, defaultPrismConfig, loadOperations } from './prism.js';
 import type { IHttpOperation, IHttpRequest } from './prism.js';
+import type { FollyConfig } from './scenario/config.js';
+import { ScenarioEngine } from './scenario/engine.js';
+
+export type { GatewayResponse, LogFn };
 
 /** An API description on disk. `StoredSpec` from the spec store fits this shape. */
 export interface SpecSource {
   name: string;
   path: string;
+  /** Where the spec came from. Arazzo documents name a spec by this URL. */
+  url?: string;
+}
+
+export interface GatewayOptions {
+  /** Scenarios that answer with Arazzo workflows. */
+  config?: FollyConfig;
+  /** For tests: the clock for time-based loops. */
+  now?: () => number;
 }
 
 export interface GatewayRequest {
@@ -18,15 +34,6 @@ export interface GatewayRequest {
   /** Parsed body. A JSON body is an object. Any other body is a string. */
   body?: unknown;
 }
-
-export interface GatewayResponse {
-  status: number;
-  headers: Record<string, string>;
-  /** Serialized body. */
-  body?: string;
-}
-
-export type LogFn = (level: 'info' | 'warn', message: string, details?: unknown) => void;
 
 interface Route {
   spec: SpecSource;
@@ -52,10 +59,6 @@ function templateToRoute(template: string): { regex: RegExp; fixed: number } {
   return { regex: new RegExp(`^${pattern}/?$`), fixed };
 }
 
-function lowerCaseKeys(headers: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
-}
-
 function normalize(template: string): string {
   return template.replace(/\{[^}]+\}/g, '{}');
 }
@@ -71,8 +74,11 @@ function problem(status: number, title: string, detail: string): GatewayResponse
 export class Gateway {
   private readonly prism = createPrism();
 
+  private engine?: ScenarioEngine;
+
   private constructor(
     private readonly routes: Route[],
+    private readonly operations: Map<string, IHttpOperation[]>,
     private readonly log: LogFn,
   ) {}
 
@@ -81,12 +87,14 @@ export class Gateway {
    * of a request. It chooses the spec by method and path only. If two specs describe the same
    * method and path, this function throws.
    */
-  static async create(specs: SpecSource[], log: LogFn = () => {}): Promise<Gateway> {
+  static async create(specs: SpecSource[], log: LogFn = () => {}, options: GatewayOptions = {}): Promise<Gateway> {
     const routes: Route[] = [];
     const owner = new Map<string, string>();
     const conflicts: string[] = [];
+    const operationsByName = new Map<string, IHttpOperation[]>();
     for (const spec of specs) {
       const operations = await loadOperations(spec.path);
+      operationsByName.set(spec.name, operations);
       const byPath = new Map<string, IHttpOperation[]>();
       for (const op of operations) {
         const key = `${op.method.toUpperCase()} ${normalize(op.path)}`;
@@ -98,7 +106,21 @@ export class Gateway {
       for (const [path, ops] of byPath) routes.push({ spec, operations: ops, ...templateToRoute(path) });
     }
     if (conflicts.length) throw new Error(`Specs overlap:\n${conflicts.map((c) => `  - ${c}`).join('\n')}`);
-    return new Gateway(routes, log);
+    const gateway = new Gateway(routes, operationsByName, log);
+    if (options.config?.scenarios.length) {
+      gateway.engine = await ScenarioEngine.create(
+        options.config,
+        {
+          specs,
+          operationsOf: (name) => operationsByName.get(name) ?? [],
+          mock: (specName, request, code) =>
+            gateway.prism.request(operationsByName.get(specName) ?? [], request, { ...defaultPrismConfig, mock: { dynamic: false, code } }),
+        },
+        log,
+        options.now,
+      );
+    }
+    return gateway;
   }
 
   get operationCount(): number {
@@ -136,13 +158,21 @@ export class Gateway {
         body: JSON.stringify(ProblemJsonError.toProblemJson(error)),
       };
     }
-    const operations = this.operationsOf(route.spec);
+    const operations = this.operations.get(route.spec.name) ?? [];
     const prismRequest: IHttpRequest = {
       method: method as IHttpRequest['method'],
       url: { path: request.path, ...(request.query ? { query: request.query } : {}) },
       headers: request.headers ?? {},
       ...(request.body !== undefined ? { body: request.body } : {}),
     };
+
+    const operation = route.operations.find((o) => o.method === method);
+    const scenario = operation ? this.engine?.scenarioFor(route.spec.name, operation) : undefined;
+    if (operation && scenario) {
+      const out = await scenario.handle(route.spec.name, operation, prismRequest);
+      this.log('info', `${label} -> ${out.status} (scenario ${scenario.name})`);
+      return out;
+    }
 
     const result = await this.prism.request(operations, prismRequest);
     if (!result.ok) {
@@ -166,20 +196,6 @@ export class Gateway {
       this.log('warn', `${label}: the response from ${route.spec.name} does not match its own schema`, validations.output);
     }
 
-    const headers: Record<string, string> = {};
-    for (const [name, value] of Object.entries(response.headers ?? {})) headers[name.toLowerCase()] = String(value);
-    let body: string | undefined;
-    if (response.body !== undefined && response.body !== null && response.statusCode !== 204) {
-      if (typeof response.body === 'string') body = response.body;
-      else {
-        body = JSON.stringify(response.body);
-        headers['content-type'] ??= 'application/json';
-      }
-    }
-    return { status: response.statusCode, headers, ...(body !== undefined ? { body } : {}) };
-  }
-
-  private operationsOf(spec: SpecSource): IHttpOperation[] {
-    return this.routes.filter((r) => r.spec === spec).flatMap((r) => r.operations);
+    return serialize(response);
   }
 }

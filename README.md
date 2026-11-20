@@ -6,7 +6,7 @@ Folly is a mock API, generated from standard API specifications (currently OpenA
 
 Folly mocks the Equinix APIs. Its goal is integration tests for API clients, for example the [Equinix Terraform provider](https://github.com/equinix/terraform-provider-equinix). A test selects an Arazzo workflow and an outcome. Folly then answers the client's calls in the order that the workflow describes.
 
-> **Status:** design and example Arazzo flows. The server does not exist yet. See [DEVELOPMENT.md](DEVELOPMENT.md) for the plan.
+> **Status:** Folly serves mock scenarios for the success outcome. Failure outcomes are planned. See [DEVELOPMENT.md](DEVELOPMENT.md) for the plan.
 
 ## Scope of the first version
 
@@ -99,7 +99,7 @@ folly serve [--out specs] [--only fabricv4,accesstokenv1] [--port 4010] [--host 
 
 - `sync` downloads the specs. `--only` limits it to the named APIs.
 - `check` compares the files in the spec directory with the lock file. It uses no network. It fails if a file is missing or changed.
-- `serve` loads the specs, checks them against the lock file, and starts the mock server. It uses no network. It listens on `127.0.0.1` unless you set `--host`. Point the client at it: the Terraform provider uses the `endpoint` argument (`EQUINIX_API_ENDPOINT`) for the API and `sts_endpoint` for STS. Folly logs each request and each Prism violation.
+- `serve` loads the specs, checks them against the lock file, and starts the mock server. `--config <file>` adds scenarios. It uses no network. It listens on `127.0.0.1` unless you set `--host`. Point the client at it: the Terraform provider uses the `endpoint` argument (`EQUINIX_API_ENDPOINT`) for the API and `sts_endpoint` for STS. Folly logs each request and each Prism violation.
 - Responses that Folly sends for an invalid request or an unknown path are Prism problem-details responses. A path that no loaded spec describes gets a 404.
 
 ### How Folly reads an Arazzo workflow
@@ -109,34 +109,40 @@ Folly acts as the server side of the workflow. The Arazzo document describes wha
 | Arazzo element | Folly behavior |
 |---|---|
 | `steps` in order | The expected sequence of requests. Nested `workflowId` steps are expanded in place. |
-| `operationId` | Matches the incoming method and path (through the OpenAPI source description). |
-| `parameters` with `$steps.*.outputs.*` | The incoming path, query, and header values must equal the earlier output. |
-| `successCriteria` | The response to send in the **success** outcome. Folly sets the status code and body fields so that the criteria are true. |
+| `operationId` | Matches the incoming method and path (through the OpenAPI source description). The `url` of the source description must be a URL that `folly sync` wrote to the lock file. |
+| `parameters` and `requestBody` | Folly compares a request value only when it knows the expected value: an earlier response of Folly (`$steps.*.outputs.*`) or an input that the configuration sets. A literal in a flow is an example, and Folly does not enforce it. |
+| `successCriteria` | The response to send when the step succeeds. Folly asks Prism for the response with the status code of the criteria, and sets the body fields that the criteria name. |
 | `onFailure` with `type: retry` and `criteria` | A loop. Folly sends a response that matches the retry `criteria` until the configured count or time ends the loop (see "Scenario configuration"). It then sends a response that matches `successCriteria`. |
 | `outputs` | Folly records the values from the response that it sent. Later steps use them. |
 | `retryAfter`, `retryLimit` | Ignored. Folly does not wait, and it makes no assumption about how many polls the client sends in a given time. |
 
-Supported criteria in the first version: `$statusCode == <number>` and `$response.body#/<json-pointer> == <literal | $inputs.* | $steps.*.outputs.*>`. Folly stops at startup with a clear message when a workflow uses any other criteria type.
+Supported conditions: `$statusCode == <number>` and `$response.body#/<json-pointer> == <literal | $inputs.* | $steps.*.outputs.*>`. Each criteria list must contain a `$statusCode` condition for a status that the operation documents. Folly refuses to start, and names the problem, when a workflow uses anything else: `goto` or `end` actions, `onSuccess`, `operationPath`, other criteria types, other operators, or other runtime expressions.
 
-A request that does not match the current expected step (wrong operation, wrong path value, or a call after the workflow ended) gets the 422 problem-details response that Prism generates for an invalid request (`UNPROCESSABLE_ENTITY`). Folly always generates this response and does not look for a documented 400 or 422 in the spec.
+What the client gets:
+
+| Request | Response |
+|---|---|
+| The next expected request | The planned response. The scenario moves on, except while a loop answers "keep waiting". |
+| A request that is not valid for the spec | Prism's response for that request (see "Validation behavior"). The scenario does not move on. |
+| A wrong operation, a wrong value that Folly knows, or a call after the workflow has finished | The 422 problem-details response that Prism generates (`UNPROCESSABLE_ENTITY`), with the differences in `validation`. The scenario does not move on. |
+| A bearer token that the `auth` scenario did not issue | The documented 401 of the operation, or a generated 401. |
 
 ### Scenario configuration
 
-A YAML file lists scenarios. Each scenario selects one Arazzo workflow and one outcome. The token flow and the resource flow are separate scenarios:
+A YAML file lists scenarios. Each scenario selects one Arazzo workflow. The token flow and the resource flow are separate scenarios. `examples/cloud-router.folly.yaml` is a complete example for the Cloud Router flows:
 
 ```yaml
-specs: ./specs              # from `folly sync`
+specs: ../specs             # the directory that `folly sync` wrote, relative to this file
 scenarios:
   - name: auth
-    flow: ./flows/common/authenticate.arazzo.yaml
+    flow: ../flows/common/authenticate.arazzo.yaml
     workflow: authenticate
-    outcome: success         # success | failure
 
   - name: cloud-router
-    flow: ./flows/fabric-cloud-router.arazzo.yaml
+    flow: ../flows/fabric-cloud-router.arazzo.yaml
     workflow: cloudRouterLifecycle
-    auth: auth               # accept only tokens that the "auth" scenario issued
-    inputs:                  # values that the workflow reads as $inputs
+    auth: auth               # accept only bearer tokens that the "auth" scenario issued
+    inputs:                  # Folly checks these values in the client requests
       name: test-router
       newName: test-router-renamed
       packageCode: LAB
@@ -144,29 +150,32 @@ scenarios:
       projectId: 44f4c4f8-2f39-494e-838c-d8e640591be5
       notificationEmails: [test@example.com]
     outcome: success
-    loops:                   # required for every polling step in the workflow
+    loops:                   # one entry for every polling step
       provisionCloudRouter.waitProvisioned: { iterations: 3 }
+      updateCloudRouterName.waitReady: { iterations: 0 }
       updateCloudRouterName.waitUpdated: { duration: 90s }
       deprovisionCloudRouter.waitDeprovisioned: { iterations: 2 }
 ```
 
-A failure outcome names the step that fails:
-
-```yaml
-    outcome: failure
-    failAt: provisionCloudRouter.createRouter
-    failWith: 400            # optional
-```
+Start the server with `folly serve --config examples/cloud-router.folly.yaml`. Folly refuses to start, and lists every problem, when a flow or the configuration is not valid.
 
 Rules for scenarios:
-- **Auth scenario.** A scenario with a stateless token workflow is repeatable. The client can call the token endpoint any number of times, at any time, and Folly answers each call. A new token is issued for each call. A failure outcome makes every token call fail, which tests client behavior when authentication fails.
-- **`auth:` binding.** If a scenario has `auth: <name>`, Folly binds the workflow input `accessToken` to the tokens that the named scenario issued. A request with any other bearer token gets the 422 response. If `auth:` is absent, Folly accepts any bearer token that Prism's security check accepts. This covers a client that uses a static token.
-- **One owner for each operation.** Several scenarios can be active at the same time. An operation (method and path) can belong to only one scenario. If two scenarios use the same operation, Folly refuses to start.
-- **Loops.** `loops` has one entry for every polling step. Folly refuses to start if an entry is missing. There is no default, so a loop cannot run for ever by accident. An entry has one of two forms:
-  - `iterations: N`: the client receives N "keep waiting" responses and then the "done" response, and Folly counts requests only.
+- **Auth scenario.** A workflow with one step and no loop repeats. The client can call the token endpoint any number of times, at any time, and Folly answers each call. The token step must have an output `accessToken: $response.body#/<field>`. Folly puts a new, unique token in that field of each response.
+- **`auth:` binding.** If a scenario has `auth: <name>`, every request for that scenario must carry a bearer token that the named scenario issued. Any issued token is valid, so a client can get a new token between two steps. If `auth:` is absent, Folly accepts any bearer token that Prism's security check accepts. This covers a client that uses a static token.
+- **One owner for each operation.** Several scenarios can be active at the same time. An operation (method and path) can belong to only one scenario. If two scenarios use the same operation, Folly refuses to start. An operation that no scenario uses gets the plain Prism response from the spec examples.
+- **Loops.** `loops` has one entry for every polling step, named `<workflowId>.<stepId>`. Folly refuses to start if an entry is missing or names a step that does not poll. There is no default, so a loop cannot run for ever by accident. An entry has one of two forms:
+  - `iterations: N`: the client receives N "keep waiting" responses and then the "done" response, and Folly counts requests only. `iterations: 0` answers "done" at once.
   - `duration: <time>` (for example `90s`): the client receives "keep waiting" responses until the time has passed, and then the "done" response. The time starts at the first request to the polling step. Folly does not predict or check how many requests arrive in that time.
     - *Tradeoff.* The clock could instead start at the request that began the change (for example the create call). That start would match a real API more closely, because a real change takes time from the create call and not from the first poll. It would also need a link between the polling step and the step that began the change, and Arazzo does not state that link. A client that polls late sees a longer wait (measured from the create call) than a real API would give, so a test that depends on the total time since the create call can pass or fail for the wrong reason. We chose the simple rule for the first version. We can add a `since: <stepId>` option later.
-- **Failure steps.** `failWith` is a status code that the operation documents. The default is the lowest documented 4xx code other than 401 and 403, or else the lowest 5xx code. Steps before `failAt` succeed.
+- **Outcome.** `outcome: success` is the only outcome that Folly supports now. A failure outcome is planned:
+
+  ```yaml
+      outcome: failure
+      failAt: provisionCloudRouter.createRouter
+      failWith: 400            # optional
+  ```
+
+  `failWith` will be a status code that the operation documents. The default will be the lowest documented 4xx code other than 401 and 403, or else the lowest 5xx code. Steps before `failAt` will succeed.
 
 ### Validation behavior
 

@@ -1,0 +1,97 @@
+// Runs the Cloud Router flows of this repository against the real catalog specs.
+// Needs the specs from `folly sync`.
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { Gateway } from '../src/gateway.js';
+import type { GatewayRequest, GatewayResponse } from '../src/gateway.js';
+import { LOCK_FILE, loadSpecStore } from '../src/spec-store.js';
+import { loadConfig } from '../src/scenario/config.js';
+
+const haveCatalog = existsSync(join('specs', LOCK_FILE));
+
+describe.skipIf(!haveCatalog)('cloudRouterLifecycle on the catalog specs', () => {
+  let clock = 0;
+  let gateway: Gateway;
+  let warnings: string[];
+
+  beforeAll(async () => {
+    const config = await loadConfig('examples/cloud-router.folly.yaml');
+    const { specs } = await loadSpecStore('specs');
+    warnings = [];
+    gateway = await Gateway.create(
+      specs,
+      (level, message) => {
+        if (level === 'warn') warnings.push(message);
+      },
+      { config, now: () => clock },
+    );
+  }, 60_000);
+
+  const body = (r: GatewayResponse) => (r.body ? JSON.parse(r.body) : undefined);
+  const send = (r: GatewayRequest) => gateway.handle(r);
+
+  it('serves the whole cycle: token, create, poll, rename, delete', async () => {
+    const tokenRequest = {
+      method: 'POST',
+      path: '/oauth2/v1/token',
+      headers: { 'content-type': 'application/json' },
+      body: { grant_type: 'client_credentials', client_id: 'id', client_secret: 'secret' },
+    };
+    const token = body(await send(tokenRequest)).access_token as string;
+    const auth = { authorization: `Bearer ${token}` };
+    const router = (id: string) => ({ method: 'GET', path: `/fabric/v4/routers/${id}`, headers: auth });
+    const state = async (id: string) => body(await send(router(id))).state as string;
+
+    // create
+    const created = await send({
+      method: 'POST',
+      path: '/fabric/v4/routers',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: {
+        type: 'XF_ROUTER',
+        name: 'test-router',
+        location: { metroCode: 'AM' },
+        package: { code: 'LAB' },
+        project: { projectId: '44f4c4f8-2f39-494e-838c-d8e640591be5' },
+        notifications: [{ type: 'ALL', emails: ['test@example.com'] }],
+      },
+    });
+    expect(created.status).toBe(200);
+    const id = body(created).uuid as string;
+
+    // wait until provisioned: 3 x "keep waiting", then done
+    expect([await state(id), await state(id), await state(id), await state(id)]).toEqual(['PROVISIONING', 'PROVISIONING', 'PROVISIONING', 'PROVISIONED']);
+    expect(body(await send(router(id))).uuid).toBe(id); // the read after create
+
+    // the token API can be called in the middle of the workflow, and both tokens work
+    const second = body(await send(tokenRequest)).access_token as string;
+    expect(second).not.toBe(token);
+
+    // rename: wait for PROVISIONED, patch, wait for the change (90 seconds), read
+    expect(await state(id)).toBe('PROVISIONED');
+    const patched = await send({
+      method: 'PATCH',
+      path: `/fabric/v4/routers/${id}`,
+      headers: { authorization: `Bearer ${second}`, 'content-type': 'application/json-patch+json' },
+      body: [{ op: 'replace', path: '/name', value: 'test-router-renamed' }],
+    });
+    expect(patched.status).toBe(200);
+    clock = 1_000;
+    expect(await state(id)).toBe('REPROVISIONING');
+    clock = 60_000;
+    expect(await state(id)).toBe('REPROVISIONING');
+    clock = 91_001;
+    expect(await state(id)).toBe('PROVISIONED');
+    expect(body(await send(router(id))).name).toBe('test-router-renamed');
+
+    // delete: 2 x DEPROVISIONING, then DEPROVISIONED
+    const deleted = await send({ method: 'DELETE', path: `/fabric/v4/routers/${id}`, headers: auth });
+    expect(deleted.status).toBe(204);
+    expect([await state(id), await state(id), await state(id)]).toEqual(['DEPROVISIONING', 'DEPROVISIONING', 'DEPROVISIONED']);
+
+    // the workflow has finished
+    expect((await send(router(id))).status).toBe(422);
+    expect(warnings.filter((w) => !w.includes('has finished'))).toEqual([]);
+  });
+});

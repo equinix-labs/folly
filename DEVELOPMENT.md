@@ -9,7 +9,7 @@ This file tracks the plan, the Prism behavior that the design relies on, and ope
 | 0. Prism check (done) | Run Prism as a library on `fabricv4` and `accesstokenv1`. Record the behavior that the design relies on. | `test/prism-behavior.test.ts` passes. |
 | 1. Spec store (done) | `folly sync`, lockfile, offline start. | A cold start loads the specs without network access. |
 | 2. Gateway (done) | Router, Prism validation, `folly serve`. | Any catalog endpoint returns a response from the spec examples. |
-| 3. Scenario engine | Load the flows, build the state machine, apply the supported criteria, loops (count and time), outputs, and the `auth` binding. | `authenticate` and `cloudRouterLifecycle` run as two scenarios, and the token call can come at any time. |
+| 3. Scenario engine (done) | Load the flows, build the state machine, apply the supported criteria, loops (count and time), outputs, and the `auth` binding. | `authenticate` and `cloudRouterLifecycle` run as two scenarios, and the token call can come at any time. |
 | 4. Failure outcomes | `outcome: failure`, `failAt`, `failWith`. | A test fails at each step of `cloudRouterLifecycle`. |
 | 5. Client test | Run the Terraform provider acceptance test for `equinix_fabric_cloud_router` against Folly. | The test passes in the success outcome, and reports the expected error in the failure outcome. |
 | 6. Package | Dockerfile (InfoSec base image), CI, usage guide. | The image builds and passes the tests in CI. |
@@ -36,6 +36,8 @@ Provider facts: the Terraform provider has an `endpoint` argument (`EQUINIX_API_
 
 ## Open questions
 
+- A scenario is strict: a request that is not the next expected step gets a 422. A real client can add requests that the flow does not list, for example a refresh read before an update. Does Folly need a tolerant mode for extra read requests (GET) that do not change the scenario?
+- Two clients that run the same workflow at the same time need separate scenario state (sessions). The first version has one state for each scenario.
 - Should an example that violates its own schema stay a warning (Prism behavior, the current choice), or should `folly serve` fail those responses? A failure would make about 11% of the catalog operations unusable until the spec is fixed. A spec audit command (`folly audit`) could list the affected operations.
 - Whether Prism's `dynamic: true` mode or the `exampleKey` option is useful for bodies without examples.
 - Failure cases that the provider handles on purpose. Example: the delete call returns error `EQ-3040055`, and the provider ignores it. Add these as named failure scenarios later.

@@ -1,0 +1,67 @@
+arazzo: 1.0.1
+info:
+  title: Jobs
+  version: 0.0.1
+sourceDescriptions:
+  - name: jobsApi
+    url: https://example.test/jobs/openapi.yaml
+    type: openapi
+  - name: authApi
+    url: https://example.test/auth/openapi.yaml
+    type: openapi
+workflows:
+  - workflowId: authenticate
+    steps:
+      - stepId: token
+        operationId: $sourceDescriptions.authApi.getToken
+        requestBody:
+          contentType: application/json
+          payload:
+            client_id: $inputs.clientId
+            client_secret: $inputs.clientSecret
+        successCriteria:
+          - condition: $statusCode == 200
+        outputs:
+          accessToken: $response.body#/access_token
+  - workflowId: runJob
+    steps:
+      - stepId: createJob
+        operationId: $sourceDescriptions.jobsApi.createJob
+        parameters:
+          - name: Authorization
+            in: header
+            value: Bearer {$inputs.accessToken}
+        requestBody:
+          contentType: application/json
+          payload:
+            name: $inputs.name
+        successCriteria:
+          - condition: $statusCode == 200
+        outputs:
+          jobId: $response.body#/id
+      - stepId: pollJob
+        operationId: $sourceDescriptions.jobsApi.getJob
+        parameters:
+          - name: jobId
+            in: path
+            value: $steps.createJob.outputs.jobId
+        successCriteria:
+          - condition: $statusCode == 200
+          - condition: $response.body#/state == 'DONE'
+        onFailure:
+          - name: stillPending
+            type: retry
+            retryAfter: 5
+            retryLimit: 10
+            criteria:
+              - condition: $statusCode == 200
+              - condition: $response.body#/state == 'PENDING'
+      - stepId: readJob
+        operationId: $sourceDescriptions.jobsApi.getJob
+        parameters:
+          - name: jobId
+            in: path
+            value: $steps.createJob.outputs.jobId
+        successCriteria:
+          - condition: $statusCode == 200
+          - condition: $response.body#/id == $steps.createJob.outputs.jobId

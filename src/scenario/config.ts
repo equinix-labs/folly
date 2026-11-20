@@ -1,0 +1,118 @@
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import { ScenarioError } from './errors.js';
+import type { LoopConfig } from './runner.js';
+
+export interface ScenarioConfig {
+  name: string;
+  /** Absolute path of the Arazzo document. */
+  flow: string;
+  workflow: string;
+  /** The name of the scenario that issues the tokens for this scenario. */
+  auth?: string;
+  inputs: Record<string, unknown>;
+  outcome: 'success';
+  loops: Record<string, LoopConfig>;
+}
+
+export interface FollyConfig {
+  file: string;
+  /** Spec directory, relative to the configuration file. */
+  specs?: string;
+  scenarios: ScenarioConfig[];
+}
+
+const UNITS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+
+/** `500ms`, `90s`, `2m`, or `1h`. */
+export function parseDuration(text: string): number {
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)$/.exec(text.trim());
+  if (!m) throw new ScenarioError(`"${text}" is not a duration. Use a number and a unit: 500ms, 90s, 2m, or 1h.`);
+  return Number(m[1]) * (UNITS[m[2] as string] as number);
+}
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+export function parseConfig(text: string, file: string): FollyConfig {
+  const problems: string[] = [];
+  let raw: unknown;
+  try {
+    raw = parseYaml(text);
+  } catch (e) {
+    throw new ScenarioError(`${file} is not valid YAML: ${(e as Error).message}`);
+  }
+  if (!isObj(raw)) throw new ScenarioError(`${file} must be a YAML mapping`);
+  const unknownKeys = (where: string, o: Obj, allowed: string[]) => {
+    for (const k of Object.keys(o)) if (!allowed.includes(k)) problems.push(`${where}: unknown key "${k}"`);
+  };
+  unknownKeys('config', raw, ['specs', 'scenarios']);
+
+  const base = dirname(file);
+  const scenarios: ScenarioConfig[] = [];
+  const names = new Set<string>();
+  for (const [i, s] of (Array.isArray(raw.scenarios) ? raw.scenarios : []).entries()) {
+    const where = `scenarios[${i}]`;
+    if (!isObj(s)) {
+      problems.push(`${where}: must be a mapping`);
+      continue;
+    }
+    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'loops']);
+    const str = (k: string) => (typeof s[k] === 'string' && s[k] !== '' ? (s[k] as string) : undefined);
+    const name = str('name');
+    const flow = str('flow');
+    const workflow = str('workflow');
+    if (!name || !/^[A-Za-z0-9_-]+$/.test(name)) problems.push(`${where}: "name" is required and may contain letters, digits, "_" and "-"`);
+    else if (names.has(name)) problems.push(`${where}: the name "${name}" is used twice`);
+    else names.add(name);
+    if (!flow) problems.push(`${where}: "flow" is required`);
+    if (!workflow) problems.push(`${where}: "workflow" is required`);
+
+    const outcome = s.outcome ?? 'success';
+    if (outcome !== 'success') problems.push(`${where}: outcome "${String(outcome)}" is not supported yet. Folly supports "success".`);
+
+    const loops: Record<string, LoopConfig> = {};
+    if (s.loops !== undefined && !isObj(s.loops)) problems.push(`${where}.loops: must be a mapping`);
+    for (const [key, v] of Object.entries(isObj(s.loops) ? s.loops : {})) {
+      const lw = `${where}.loops.${key}`;
+      if (!isObj(v) || Object.keys(v).length !== 1) {
+        problems.push(`${lw}: use exactly one of "iterations" or "duration"`);
+      } else if (typeof v.iterations === 'number' && Number.isInteger(v.iterations) && v.iterations >= 0) {
+        loops[key] = { iterations: v.iterations };
+      } else if (typeof v.duration === 'string') {
+        try {
+          loops[key] = { durationMs: parseDuration(v.duration) };
+        } catch (e) {
+          problems.push(`${lw}: ${(e as Error).message}`);
+        }
+      } else problems.push(`${lw}: "iterations" must be a whole number of 0 or more, and "duration" must be a string such as 90s`);
+    }
+    if (s.inputs !== undefined && !isObj(s.inputs)) problems.push(`${where}.inputs: must be a mapping`);
+    if (name && flow && workflow) {
+      scenarios.push({
+        name,
+        flow: resolve(base, flow),
+        workflow,
+        ...(str('auth') ? { auth: str('auth') as string } : {}),
+        inputs: isObj(s.inputs) ? s.inputs : {},
+        outcome: 'success',
+        loops,
+      });
+    }
+  }
+  if (typeof raw.specs !== 'undefined' && typeof raw.specs !== 'string') problems.push('config: "specs" must be a string');
+  if (problems.length) throw new ScenarioError(`${file} is not a valid Folly configuration`, problems);
+  return { file, ...(typeof raw.specs === 'string' ? { specs: resolve(base, raw.specs) } : {}), scenarios };
+}
+
+export async function loadConfig(path: string): Promise<FollyConfig> {
+  const file = resolve(path);
+  let text: string;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch {
+    throw new ScenarioError(`Cannot read the configuration file ${file}`);
+  }
+  return parseConfig(text, file);
+}

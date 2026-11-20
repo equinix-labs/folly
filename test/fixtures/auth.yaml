@@ -1,0 +1,38 @@
+openapi: 3.0.3
+info:
+  title: Auth
+  version: 1.0.0
+servers:
+  - url: https://auth.example.test
+paths:
+  /token:
+    post:
+      operationId: getToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_id, client_secret]
+              properties:
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        '200':
+          description: The token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token]
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string }
+              example: { access_token: string, token_type: Bearer }
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema: { type: object }
+              example: { error: bad }

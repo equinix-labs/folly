@@ -2,6 +2,8 @@
 import { parseArgs } from 'node:util';
 import { Gateway } from './gateway.js';
 import { createHttpServer } from './http-server.js';
+import { loadConfig } from './scenario/config.js';
+import { ScenarioError } from './scenario/errors.js';
 import { SpecStoreError, loadSpecStore } from './spec-store.js';
 import { DEFAULT_CATALOG_URL, sync } from './sync.js';
 
@@ -16,6 +18,7 @@ Options:
   --out <dir>        Spec directory (default: specs)
   --catalog <url>    Catalog URL for sync (default: ${DEFAULT_CATALOG_URL})
   --only <a,b,...>   Use only these API names, for sync and serve (for example fabricv4,accesstokenv1)
+  --config <file>    Scenario configuration for serve (a YAML file)
   --port <number>    Port for serve (default: 4010)
   --host <address>   Address for serve (default: 127.0.0.1)
   -h, --help         Show this text
@@ -29,6 +32,7 @@ async function main(argv: string[]): Promise<number> {
       out: { type: 'string', default: 'specs' },
       catalog: { type: 'string', default: DEFAULT_CATALOG_URL },
       only: { type: 'string' },
+      config: { type: 'string' },
       port: { type: 'string', default: '4010' },
       host: { type: 'string', default: '127.0.0.1' },
       help: { type: 'boolean', short: 'h', default: false },
@@ -54,7 +58,8 @@ async function main(argv: string[]): Promise<number> {
     }
     if (command === 'serve') {
       const only = values.only?.split(',').filter(Boolean);
-      const { specs } = await loadSpecStore(out);
+      const config = values.config ? await loadConfig(values.config) : undefined;
+      const { specs } = await loadSpecStore(values.out === 'specs' && config?.specs ? config.specs : out);
       const selected = only?.length ? specs.filter((s) => only.includes(s.name)) : specs;
       if (only?.length && selected.length !== only.length) {
         const missing = only.filter((n) => !selected.some((s) => s.name === n));
@@ -65,7 +70,7 @@ async function main(argv: string[]): Promise<number> {
         const line = `${new Date().toISOString()} ${level} ${message}`;
         if (level === 'warn') console.error(details === undefined ? line : `${line} ${JSON.stringify(details)}`);
         else console.log(line);
-      });
+      }, config ? { config } : {});
       const server = createHttpServer(gateway);
       const port = Number(values.port);
       await new Promise<void>((resolve, reject) => {
@@ -87,7 +92,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
   } catch (e) {
-    if (e instanceof SpecStoreError) {
+    if (e instanceof SpecStoreError || e instanceof ScenarioError) {
       console.error(`Error: ${e.message}`);
       return 1;
     }

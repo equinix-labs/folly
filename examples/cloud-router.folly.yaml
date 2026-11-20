@@ -1,0 +1,27 @@
+# One Terraform apply, update, and destroy cycle for equinix_fabric_cloud_router.
+# Start the server with:  folly serve --config examples/cloud-router.folly.yaml
+specs: ../specs
+
+scenarios:
+  # The client can ask for a token at any time. Folly issues a new token for each request.
+  - name: auth
+    flow: ../flows/common/authenticate.arazzo.yaml
+    workflow: authenticate
+
+  - name: cloud-router
+    flow: ../flows/fabric-cloud-router.arazzo.yaml
+    workflow: cloudRouterLifecycle
+    auth: auth            # accept only bearer tokens that the "auth" scenario issued
+    inputs:               # Folly checks these values in the client requests
+      name: test-router
+      newName: test-router-renamed
+      packageCode: LAB
+      metroCode: AM
+      projectId: 44f4c4f8-2f39-494e-838c-d8e640591be5
+      notificationEmails: [test@example.com]
+    outcome: success
+    loops:                # one entry for every polling step
+      provisionCloudRouter.waitProvisioned: { iterations: 3 }
+      updateCloudRouterName.waitReady: { iterations: 0 }
+      updateCloudRouterName.waitUpdated: { duration: 90s }
+      deprovisionCloudRouter.waitDeprovisioned: { iterations: 2 }
