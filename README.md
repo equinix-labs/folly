@@ -84,20 +84,23 @@ Check the files with `redocly lint`. It validates the Arazzo structure only.
 ### Components
 
 1. **Spec store and `folly sync`.** `folly sync` reads the catalog, downloads each `service-desc` file to `specs/`, and writes `specs/folly-specs.lock.json` with the URL and the SHA-256 checksum of each file. Folly starts from `specs/` and needs no network. If any download or check fails, `folly sync` changes nothing on disk.
-2. **Router.** Folly matches the request method and path to the `servers` and `paths` of the loaded specs. If two specs match the same path, Folly refuses to start.
+2. **Router.** Folly chooses the spec by the method and the path of the request. It ignores the host, because the catalog APIs run on different hosts and none of them has a base path. If two specs have the same method and path, Folly refuses to start. If two specs match a path, the route with more fixed path segments wins.
 3. **Prism.** Folly uses `@stoplight/prism-http` as a library, with one instance per spec. Prism validates the request, builds a mock response, and validates the response. Folly does not write its own validator.
 4. **Scenario engine.** It loads the Arazzo workflow and builds a state machine. See the next section.
 5. **Response builder.** It starts from the Prism mock body for the chosen status code. It then sets the fields that the step criteria require (for example `state`), and it keeps values consistent across steps (for example `uuid`). Prism validates the final body.
 
-### Spec commands
+### Commands
 
 ```
-folly sync [--out specs] [--catalog <url>] [--only fabricv4,accesstokenv1]
+folly sync  [--out specs] [--catalog <url>] [--only fabricv4,accesstokenv1]
 folly check [--out specs]
+folly serve [--out specs] [--only fabricv4,accesstokenv1] [--port 4010] [--host 127.0.0.1]
 ```
 
 - `sync` downloads the specs. `--only` limits it to the named APIs.
 - `check` compares the files in the spec directory with the lock file. It uses no network. It fails if a file is missing or changed.
+- `serve` loads the specs, checks them against the lock file, and starts the mock server. It uses no network. It listens on `127.0.0.1` unless you set `--host`. Point the client at it: the Terraform provider uses the `endpoint` argument (`EQUINIX_API_ENDPOINT`) for the API and `sts_endpoint` for STS. Folly logs each request and each Prism violation.
+- Responses that Folly sends for an invalid request or an unknown path are Prism problem-details responses. A path that no loaded spec describes gets a 404.
 
 ### How Folly reads an Arazzo workflow
 
@@ -170,7 +173,7 @@ Rules for scenarios:
 Folly uses Prism for validation. Prism behaves as follows:
 
 - **Invalid request.** Prism looks in the spec for a documented response in this order: 422 then 400 (415, 422, 400 for a wrong content type, and 401 for a security failure). It sends the first one that the operation documents, with the example body from the spec. If the operation documents none of them, Prism generates a 422 problem-details response. For `createCloudRouter` the client gets the documented 400. For `getCloudRouterByUuid` the client gets a generated 422. Prism lists the real violations in `validations.input`, and Folly logs them.
-- **Invalid response.** In mock mode Prism only reports a violation in `validations.output`. It still sends the response. Folly changes the response body (see "How Folly reads an Arazzo workflow"), so Folly calls Prism's `validateOutput` on the final response. A violation means that the flow or the spec has an error. Folly then sends Prism's `VIOLATIONS` problem-details response (status 500) with the violations, and logs them.
+- **Invalid response.** In mock mode Prism only reports a violation in `validations.output`. It still sends the response. Folly does the same for a response that comes straight from the spec examples: it sends the response and logs a warning. Some catalog examples do not match their own schema, and the client must still get a response. Folly also validates a response that it builds itself (a scenario changes the body, see "How Folly reads an Arazzo workflow"). A violation in such a response means that the flow or the spec has an error. Folly then sends Prism's `VIOLATIONS` problem-details response (status 500) with the violations, and logs them.
 - **Unknown path.** Prism returns a 404 error (`NO_PATH_MATCHED_ERROR`).
 - There is no warn mode and no 418 response.
 

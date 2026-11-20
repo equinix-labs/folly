@@ -1,0 +1,27 @@
+openapi: 3.0.3
+info:
+  title: Toys
+  version: 1.0.0
+servers:
+  - url: https://toys.example.test
+paths:
+  /toys:
+    get:
+      operationId: listToys
+      responses:
+        '200':
+          description: The toys
+          content:
+            application/json:
+              schema: { type: array, items: { type: string } }
+              example: [ball, bone]
+  /pets/special:
+    get:
+      operationId: getSpecialPet
+      responses:
+        '200':
+          description: A fixed path that overlaps /pets/{petId} in the pets spec
+          content:
+            application/json:
+              schema: { type: object, properties: { special: { type: boolean } } }
+              example: { special: true }

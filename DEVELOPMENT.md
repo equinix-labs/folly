@@ -8,7 +8,7 @@ This file tracks the plan, the Prism behavior that the design relies on, and ope
 |---|---|---|
 | 0. Prism check (done) | Run Prism as a library on `fabricv4` and `accesstokenv1`. Record the behavior that the design relies on. | `test/prism-behavior.test.ts` passes. |
 | 1. Spec store (done) | `folly sync`, lockfile, offline start. | A cold start loads the specs without network access. |
-| 2. Gateway | Router, one Prism instance per spec, Prism validation. | Any catalog endpoint returns a valid generated response. |
+| 2. Gateway (done) | Router, Prism validation, `folly serve`. | Any catalog endpoint returns a response from the spec examples. |
 | 3. Scenario engine | Load the flows, build the state machine, apply the supported criteria, loops (count and time), outputs, and the `auth` binding. | `authenticate` and `cloudRouterLifecycle` run as two scenarios, and the token call can come at any time. |
 | 4. Failure outcomes | `outcome: failure`, `failAt`, `failWith`. | A test fails at each step of `cloudRouterLifecycle`. |
 | 5. Client test | Run the Terraform provider acceptance test for `equinix_fabric_cloud_router` against Folly. | The test passes in the success outcome, and reports the expected error in the failure outcome. |
@@ -27,6 +27,8 @@ Self-test option: Redocly Respect runs an Arazzo workflow as a client. Folly can
 | Response validation | In mock mode Prism only reports (`validations.output`). Folly calls `validateOutput` on the final response. It works on a response that Folly builds by hand. Import it from `@stoplight/prism-http/dist/validator/index.js`, because the package root does not export it. |
 | Status selection | `config.mock.code` selects a documented response, for example 404 for `getCloudRouterByUuid`. This supports `failWith`. |
 | Security check | Prism checks that `Authorization` uses the Bearer scheme and is not empty. It accepts any token value. A missing header, an empty token, or the Basic scheme gives the documented 401. Folly does the `auth:` token binding. |
+| Spec quality | 55 of the 499 operations in the 23 catalog specs have an example that does not match the response schema of the spec (35 in `fabricv4`, for example a `pagination.next` that is not a string). Folly sends these responses and logs a warning, as Prism does. |
+| Violation paths | Prism writes the name of a path parameter in lower case in a violation (`petid` for `petId`). |
 | Mock body | The example from the spec, for example `state: PROVISIONED` for a GET on a router. Folly patches `state` for the loop responses. |
 | Error bodies | Static examples from the spec. An invalid `package.code` returns the documented 400 body "Package not found". The text does not describe the real violation, so a test must not rely on the message of a mocked 400. The real violations are in Folly's log. |
 
@@ -34,5 +36,6 @@ Provider facts: the Terraform provider has an `endpoint` argument (`EQUINIX_API_
 
 ## Open questions
 
+- Should an example that violates its own schema stay a warning (Prism behavior, the current choice), or should `folly serve` fail those responses? A failure would make about 11% of the catalog operations unusable until the spec is fixed. A spec audit command (`folly audit`) could list the affected operations.
 - Whether Prism's `dynamic: true` mode or the `exampleKey` option is useful for bodies without examples.
 - Failure cases that the provider handles on purpose. Example: the delete call returns error `EQ-3040055`, and the provider ignores it. Add these as named failure scenarios later.

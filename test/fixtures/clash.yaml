@@ -1,0 +1,14 @@
+openapi: 3.0.3
+info:
+  title: Clash
+  version: 1.0.0
+paths:
+  /pets/{id}:
+    get:
+      operationId: clash
+      responses:
+        '200':
+          description: Same method and path as getPet in the pets spec
+          content:
+            application/json:
+              example: {}
