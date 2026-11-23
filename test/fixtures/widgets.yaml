@@ -1,0 +1,275 @@
+openapi: 3.0.3
+info:
+  title: Widgets
+  version: 1.0.0
+servers:
+  - url: https://widgets.example.test
+paths:
+  /widgets:
+    post:
+      operationId: createWidget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                size: { type: integer }
+                tags: { type: array, items: { type: string } }
+                owner: { type: object, properties: { name: { type: string } } }
+                extra: { type: string }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+              example:
+                id: 0a1b2c3d-1111-4222-8333-444455556666
+                href: https://widgets.example.test/widgets/0a1b2c3d-1111-4222-8333-444455556666
+                name: example-widget
+                size: 1
+                tags: [example]
+                owner: { name: example-owner }
+                state: ACTIVE
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: W-400, message: Invalid widget }
+  /widgets/{widgetId}:
+    parameters:
+      - name: widgetId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getWidget
+      responses:
+        '200':
+          description: The widget
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+              example:
+                id: 0a1b2c3d-1111-4222-8333-444455556666
+                href: https://widgets.example.test/widgets/0a1b2c3d-1111-4222-8333-444455556666
+                name: example-widget
+                size: 1
+                tags: [example]
+                owner: { name: example-owner }
+                state: ACTIVE
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: W-404, message: No such widget }
+    patch:
+      operationId: updateWidget
+      requestBody:
+        required: true
+        content:
+          application/json-patch+json:
+            schema:
+              oneOf:
+                - { type: array, items: { type: object } }
+                - { type: object }
+      responses:
+        '200':
+          description: The changed widget
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+              example:
+                id: 0a1b2c3d-1111-4222-8333-444455556666
+                href: https://widgets.example.test/widgets/0a1b2c3d-1111-4222-8333-444455556666
+                name: example-widget
+                size: 1
+                tags: [example]
+                owner: { name: example-owner }
+                state: ACTIVE
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: W-404, message: No such widget }
+    put:
+      operationId: replaceWidget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string }, size: { type: integer } } }
+      responses:
+        '200':
+          description: The widget
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+              example:
+                id: 0a1b2c3d-1111-4222-8333-444455556666
+                href: https://widgets.example.test/widgets/0a1b2c3d-1111-4222-8333-444455556666
+                name: example-widget
+                size: 1
+                tags: [example]
+                owner: { name: example-owner }
+                state: ACTIVE
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: W-404, message: No such widget }
+    delete:
+      operationId: deleteWidget
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: W-404, message: No such widget }
+  /gizmos:
+    post:
+      operationId: createGizmo
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string } } }
+      responses:
+        '201':
+          description: A response without a property that holds an id
+          content:
+            application/json:
+              schema: { type: object, properties: { serial: { type: string }, name: { type: string } } }
+              example: { serial: ABC, name: example-gizmo }
+  /gizmos/{gizmoId}:
+    get:
+      operationId: getGizmo
+      parameters:
+        - name: gizmoId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The gizmo
+          content:
+            application/json:
+              schema: { type: object, properties: { serial: { type: string }, name: { type: string } } }
+              example: { serial: ABC, name: example-gizmo }
+  /sprockets:
+    post:
+      operationId: createSprocket
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string } } }
+      responses:
+        '200':
+          description: The request (this status has no id)
+          content:
+            application/json:
+              schema: { type: object, properties: { name: { type: string } } }
+              example: { name: from-the-200-response }
+        '201':
+          description: The created sprocket
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Sprocket' }
+              example: { uuid: 7c1b2c3d-1111-4222-8333-444455556666, name: example-sprocket }
+  /sprockets/{sprocketId}:
+    get:
+      operationId: getSprocket
+      parameters:
+        - name: sprocketId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The sprocket
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Sprocket' }
+              example: { uuid: 7c1b2c3d-1111-4222-8333-444455556666, name: example-sprocket }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: S-404, message: No such sprocket }
+  /uploads:
+    post:
+      operationId: createUpload
+      responses:
+        '200':
+          description: A file id
+          content:
+            application/json:
+              schema: { type: object, properties: { fileId: { type: string } } }
+              example: { fileId: 329a0bcd-0b2f-4bc5-b875-b506aa4b9730 }
+  /uploads/{deviceId}:
+    post:
+      operationId: uploadForDevice
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: A file id
+          content:
+            application/json:
+              schema: { type: object, properties: { fileId: { type: string } } }
+              example: { fileId: 329a0bcd-0b2f-4bc5-b875-b506aa4b9730 }
+  /orphans/{orphanId}:
+    get:
+      operationId: getOrphan
+      parameters:
+        - name: orphanId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: A resource that nothing creates
+          content:
+            application/json:
+              schema: { type: object, properties: { id: { type: string } } }
+              example: { id: fixed }
+components:
+  schemas:
+    Sprocket:
+      type: object
+      required: [uuid, name]
+      properties:
+        uuid: { type: string, format: uuid }
+        name: { type: string }
+    Widget:
+      type: object
+      additionalProperties: false
+      required: [id, name, state]
+      properties:
+        id: { type: string, format: uuid }
+        href: { type: string }
+        name: { type: string }
+        size: { type: integer }
+        tags: { type: array, items: { type: string } }
+        owner: { type: object, properties: { name: { type: string } } }
+        state: { type: string, enum: [ACTIVE, GONE] }
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }

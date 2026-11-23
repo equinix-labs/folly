@@ -1,0 +1,271 @@
+import { randomInt, randomUUID } from 'node:crypto';
+import jsonPatch from 'fast-json-patch';
+import type { Operation } from 'fast-json-patch';
+import { extractPathParams } from '../path.js';
+import type { IHttpOperation, IHttpRequest, IHttpResponse } from '../prism.js';
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
+const clone = <T>(v: T): T => structuredClone(v);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type Role = 'create' | 'read' | 'update' | 'replace' | 'delete';
+
+/**
+ * A kind of resource: a collection that a POST operation creates resources in, and the path of one
+ * resource (the collection path and one more path parameter).
+ */
+export interface ResourceKind {
+  specName: string;
+  /** The collection path, for example `/fabric/v4/routers`. */
+  collectionPath: string;
+  /** The path of one resource, for example `/fabric/v4/routers/{routerId}`. */
+  itemPath: string;
+  /** The path parameter that holds the id, for example `routerId`. */
+  idParam: string;
+  /** The format of the id, from the schema of the path parameter. */
+  idFormat: 'uuid' | 'integer' | 'string';
+  /** The `POST` operation that creates a resource. */
+  createOp: IHttpOperation;
+  /** The property of the resource that holds the id. Folly finds it in the sample body of the create response. */
+  idProperty?: string;
+  /**
+   * The status of the create response that has the id property. An operation can document more than
+   * one success status, and only one of them (for example 201) is the created resource.
+   */
+  createStatus?: number;
+}
+
+export type ShapeResult =
+  /** The body to send. Call `commit` when Folly sends the response. */
+  | { body: unknown; commit: () => void }
+  /** No such resource. */
+  | { notFound: true }
+  /** The request cannot change the resource, for example a patch with a path that does not exist. */
+  | { invalid: string };
+
+export interface ShapeOptions {
+  /**
+   * The request belongs to a scenario. The flow decides what exists, so a read or a change of a
+   * resource that Folly does not know gets the body from the spec example.
+   */
+  scenario: boolean;
+  /** The number of schema violations in a response body. */
+  violations: (body: unknown) => number;
+}
+
+interface Resource {
+  body: Obj;
+  deleted: boolean;
+}
+
+/** `{name}` and `[name]` become the same key for every concrete path. */
+const key = (spec: string, path: string, method?: string) => `${spec}:${method ? `${method} ` : ''}${path}`;
+
+function paramFormat(operations: IHttpOperation[], itemPath: string, name: string): ResourceKind['idFormat'] {
+  for (const op of operations) {
+    if (op.path !== itemPath) continue;
+    const schema = op.request?.path?.find((p) => p.name === name)?.schema as { type?: string; format?: string } | undefined;
+    if (schema?.format === 'uuid') return 'uuid';
+    if (schema?.type === 'integer' || schema?.type === 'number') return 'integer';
+  }
+  return 'string';
+}
+
+/** Find the collections that a POST operation fills, and that have an item path with one parameter. */
+export function discoverKinds(specName: string, operations: IHttpOperation[]): ResourceKind[] {
+  const kinds: ResourceKind[] = [];
+  for (const create of operations.filter((o) => o.method === 'post')) {
+    const hasBody = create.responses.some((r) => /^2/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json')));
+    if (!hasBody) continue;
+    // The item path must have an operation that reads, changes, or deletes the resource. A path with only a POST
+    // (for example a file upload to a device) is not a resource.
+    const itemPaths = new Set(
+      operations
+        .filter((o) => o.path.startsWith(`${create.path}/{`) && /^\/\{[^/}]+\}$/.test(o.path.slice(create.path.length)))
+        .filter((o) => ['get', 'put', 'patch', 'delete'].includes(o.method))
+        .map((o) => o.path),
+    );
+    if (itemPaths.size !== 1) continue; // none, or more than one: Folly cannot tell which one is the resource
+    const itemPath = [...itemPaths][0] as string;
+    const idParam = itemPath.slice(create.path.length + 2, -1);
+    kinds.push({ specName, collectionPath: create.path, itemPath, idParam, idFormat: paramFormat(operations, itemPath, idParam), createOp: create });
+  }
+  return kinds;
+}
+
+/** Replace `from` with `to` in every string of a JSON value. */
+function rewrite(value: unknown, from: string, to: string): unknown {
+  if (typeof value === 'string') return value.split(from).join(to);
+  if (Array.isArray(value)) return value.map((v) => rewrite(v, from, to));
+  if (isObj(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewrite(v, from, to)]));
+  return value;
+}
+
+/** Copy the values of the request into the response. `strict` copies only the properties that the response already has. */
+function overlay(target: Obj, source: unknown, strict: boolean): Obj {
+  if (!isObj(source)) return target;
+  for (const [k, v] of Object.entries(source)) {
+    if (!(k in target)) {
+      if (!strict) target[k] = clone(v);
+    } else if (isObj(target[k]) && isObj(v)) overlay(target[k] as Obj, v, strict);
+    else target[k] = clone(v);
+  }
+  return target;
+}
+
+/** RFC 7386. */
+function mergePatch(target: Obj, patch: Obj): Obj {
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete target[k];
+    else if (isObj(v)) target[k] = mergePatch(isObj(target[k]) ? (target[k] as Obj) : {}, v);
+    else target[k] = clone(v);
+  }
+  return target;
+}
+
+/** A new value that looks like the example: the same length, and a digit for a digit, a letter for a letter. */
+function randomLike(example: string): string {
+  const hex = '0123456789abcdef';
+  return [...example]
+    .map((c) => {
+      if (/[0-9]/.test(c)) return String(randomInt(10));
+      if (/[a-f]/.test(c)) return hex[randomInt(6) + 10] as string;
+      if (/[A-F]/.test(c)) return (hex[randomInt(6) + 10] as string).toUpperCase();
+      return c;
+    })
+    .join('');
+}
+
+/** Find the property that holds the id in the body of a create response. */
+function idPropertyOf(kind: ResourceKind, body: Obj): string | undefined {
+  const link = ['href', 'self', 'url'].map((k) => body[k]).find((v) => typeof v === 'string') as string | undefined;
+  if (link) {
+    const hit = Object.entries(body).find(([, v]) => typeof v === 'string' && v !== '' && link.endsWith(`/${v}`));
+    if (hit) return hit[0];
+  }
+  return ['uuid', 'id', kind.idParam].find((k) => typeof body[k] === 'string' || typeof body[k] === 'number');
+}
+
+export class ResourceStore {
+  private readonly resources = new Map<ResourceKind, Map<string, Resource>>();
+  private readonly byCollection = new Map<string, ResourceKind>();
+  private readonly byItem = new Map<string, ResourceKind>();
+  private counter = 1000;
+  /**
+   * Keep the kinds for which Folly finds the id property in a sample body of the create response.
+   * A kind without an id property keeps no resources, so its operations return the spec example.
+   */
+  static async create(
+    kinds: ResourceKind[],
+    sample: (kind: ResourceKind, status: number) => Promise<unknown>,
+    log: (message: string) => void = () => {},
+  ): Promise<ResourceStore> {
+    const usable: ResourceKind[] = [];
+    for (const kind of kinds) {
+      const statuses = kind.createOp.responses
+        .filter((r) => /^2\d\d$/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json')))
+        .map((r) => Number(r.code))
+        .sort((x, y) => x - y);
+      let found: { idProperty: string; createStatus: number } | undefined;
+      for (const status of statuses) {
+        const body = await sample(kind, status);
+        const idProperty = isObj(body) ? idPropertyOf(kind, body) : undefined;
+        if (idProperty) {
+          found = { idProperty, createStatus: status };
+          break;
+        }
+      }
+      if (found) usable.push({ ...kind, ...found });
+      else log(`${kind.collectionPath}: Folly cannot find the id property in a success response, so it keeps no resources for this path`);
+    }
+    return new ResourceStore(usable);
+  }
+
+  /** The status of the create response that Folly changes, if the operation creates resources that Folly keeps. */
+  createStatus(spec: string, op: IHttpOperation): number | undefined {
+    return this.byCollection.get(key(spec, op.path, op.method))?.createStatus;
+  }
+
+  private constructor(readonly kinds: ResourceKind[]) {
+    for (const kind of kinds) {
+      this.resources.set(kind, new Map());
+      this.byCollection.set(key(kind.specName, kind.collectionPath, 'post'), kind);
+      this.byItem.set(key(kind.specName, kind.itemPath), kind);
+    }
+  }
+
+  private roleOf(spec: string, op: IHttpOperation): { kind: ResourceKind; role: Role } | undefined {
+    const created = this.byCollection.get(key(spec, op.path, op.method));
+    if (created) return { kind: created, role: 'create' };
+    const kind = this.byItem.get(key(spec, op.path));
+    const role = ({ get: 'read', patch: 'update', put: 'replace', delete: 'delete' } as Record<string, Role>)[op.method];
+    return kind && role ? { kind, role } : undefined;
+  }
+
+  private newId(kind: ResourceKind, old: unknown): string | number {
+    if (kind.idFormat === 'uuid' || (typeof old === 'string' && UUID.test(old))) return randomUUID();
+    if (kind.idFormat === 'integer' || typeof old === 'number') return this.counter++;
+    return typeof old === 'string' && old.length > 3 ? randomLike(old) : `${kind.idParam}-${this.counter++}`;
+  }
+
+  /** The number of resources of each kind that Folly keeps now. */
+  count(kind: ResourceKind): number {
+    return this.resources.get(kind)?.size ?? 0;
+  }
+
+  /**
+   * Build the body of a response from the resources of this run. Returns undefined when the
+   * operation is not an operation on a resource, or when the response is not a success response with
+   * a body. A create, an update, and a delete change the store only when the caller calls `commit`.
+   */
+  shape(spec: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, options: ShapeOptions): ShapeResult | undefined {
+    const found = this.roleOf(spec, op);
+    if (!found || response.statusCode < 200 || response.statusCode >= 300) return undefined;
+    const { kind, role } = found;
+    const store = this.resources.get(kind) as Map<string, Resource>;
+
+    if (role === 'create') {
+      if (!isObj(response.body) || response.statusCode !== kind.createStatus) return undefined;
+      const base = clone(response.body);
+      const idProperty = kind.idProperty as string;
+      if (!(idProperty in base)) return undefined;
+      const oldId = base[idProperty];
+      const id = this.newId(kind, oldId);
+      const build = (strict: boolean): Obj => {
+        let body = typeof oldId === 'string' && oldId.length >= 4 ? (rewrite(base, oldId, String(id)) as Obj) : clone(base);
+        body = overlay(body, request.body, strict);
+        body[idProperty] = id;
+        return body;
+      };
+      // Copy all the values of the request. If that adds a schema violation, copy only the properties that the example has.
+      const before = options.violations(base);
+      let body = build(false);
+      if (options.violations(body) > before) body = build(true);
+      return { body: clone(body), commit: () => void store.set(String(id), { body, deleted: false }) };
+    }
+
+    const id = extractPathParams(op.path, request.url.path)[kind.idParam];
+    const resource = id === undefined ? undefined : store.get(id);
+    if (!resource || (resource.deleted && !options.scenario)) return options.scenario ? undefined : { notFound: true };
+    const hasId = isObj(response.body) && (kind.idProperty as string) in response.body;
+
+    if (role === 'read') return { body: clone(resource.body), commit: () => {} };
+
+    if (role === 'delete') return { body: response.body, commit: () => void (resource.deleted = true) };
+
+    // update (PATCH) and replace (PUT)
+    let next: Obj;
+    if (role === 'update' && Array.isArray(request.body)) {
+      try {
+        next = jsonPatch.applyPatch(clone(resource.body), clone(request.body) as Operation[], true).newDocument as Obj;
+      } catch (e) {
+        return { invalid: `The patch cannot change the resource: ${(e as Error).message}` };
+      }
+    } else if (role === 'update' && isObj(request.body)) next = mergePatch(clone(resource.body), request.body);
+    else if (role === 'replace' && isObj(request.body)) next = overlay(clone(resource.body), request.body, false);
+    else return undefined;
+    next[kind.idProperty as string] = resource.body[kind.idProperty as string];
+    return { body: hasId ? clone(next) : response.body, commit: () => void (resource.body = next) };
+  }
+}

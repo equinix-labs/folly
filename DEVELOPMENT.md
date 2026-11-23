@@ -12,7 +12,7 @@ This file tracks the plan, the Prism behavior that the design relies on, and ope
 | 3. Scenario engine (done) | Load the flows, build the state machine, apply the supported criteria, loops (count and time), outputs, and the `auth` binding. | `authenticate` and `cloudRouterLifecycle` run as two scenarios, and the token call can come at any time. |
 | 4. Failure outcomes (done) | `outcome: failure`, `failAt`, `failWith`. | A test fails at each step of `cloudRouterLifecycle`. |
 | 5. Client test (partly done) | Run the Terraform provider against Folly. Done: the create, update, and delete functions of `equinix_fabric_cloud_router` run through `client-tests/terraform-provider` (success, create fails, update fails). Not done: the real acceptance test needs the Terraform CLI and a tolerant mode for the extra reads that the test harness sends. | The acceptance test passes in the success outcome and reports the expected error in the failure outcome. |
-| 6. Resource state | A per-run store of the resources that Folly created, so that responses stay consistent (see "Resource state" below). | Two creates return different ids, and a read returns the values of the create call. |
+| 6. Resource state (done) | A per-run store of the resources that Folly created, so that responses stay consistent (see "Resource state" below). | Two creates return different ids, and a read returns the values of the create call. |
 | 7. Package | Dockerfile (InfoSec base image), CI, usage guide. | The image builds and passes the tests in CI. |
 
 Self-test option: Redocly Respect runs an Arazzo workflow as a client. Folly can serve the same workflow, and Respect can call it.
@@ -37,16 +37,21 @@ Provider facts: the Terraform provider has an `endpoint` argument (`EQUINIX_API_
 
 ## Resource state
 
-Today the responses for an operation come from the spec example, plus the fields that a flow sets. Two creates return the same `uuid`. A GET returns the example, not the created router. The flows echo the fields that one client needs (name, package, notifications), and that is the only consistency. Planned design:
+Implemented in `src/state/store.ts`. The README describes the behavior for users. Notes for the next developer:
 
-- Folly keeps an in-memory store of resources for one run. A create operation (a POST that returns a body with an identifier) builds the resource from the Prism response, a new identifier (a random UUID for a `uuid` format, and the `href` values rewritten with it), and the values of the request body for every property that the request and the response share. It stores the resource.
-- A read of one resource looks it up by the path parameter and returns the stored values. An unknown id gets the documented 404. A PATCH or PUT changes the stored resource. A DELETE removes it or sets its state.
-- A scenario still decides the order, the loops, and the failures. It sets the `state` on top of the stored resource. The echo criteria in the flows are then not needed.
-- Folly must link the create operation to the read, update, and delete operations. Arazzo already states one link in a flow (`routerId: $response.body#/uuid`). For operations outside a flow, Folly can use the path structure (`POST /routers` and `/routers/{routerId}`) and a configuration entry when the guess is wrong.
+- **Discovery.** `discoverKinds` finds the pairs of a collection `POST` and one item path that has a `GET`, `PUT`, `PATCH`, or `DELETE`. `ResourceStore.create` asks Prism for a sample of each success response of the create operation (without request validation) and takes the first status whose body has an id property. A sample is needed because 24 of the create operations have no example in the spec. The create status matters: Fabric connections, service tokens, and ports document a 200 response that has the shape of the request (no `uuid`) and a 201 or 202 response with the created resource. The gateway answers a create with the status that has the id. With the 23 catalog specs, Folly keeps 48 types, and `folly serve` prints the number. A path with only a `POST` is not a type, for example `/ne/v1/devices/licenseFiles/{uuid}`, which uploads a license file to a device (its response has a `fileId`, and no operation reads a file). The decision is made at startup, so the behavior of a type does not change during a run.
+- **Id format.** The format comes from the schema of the path parameter of the item operations (`uuid`, integer, or other). A string id that is not a UUID is generated with the same shape as the example.
+- **Values of the request.** The create copies all values of the request into the response, then checks the response against the schema. If that adds a violation (for example a property that the schema forbids), Folly copies only the properties that the example has.
+- **Commit.** A create, a patch, and a delete take effect only after the response passed the checks. A request that a scenario refuses does not change the store.
+- **Scenarios.** In a scenario the flow decides what exists. A read of a resource that Folly does not keep gets the body from the spec example, and the flow's criteria still set the fields. The echo criteria in the Cloud Router flows are redundant with the store. They stay so that `stateful: false` still works for the provider test.
+- **Deleted resources.** A delete marks the resource. A read outside a scenario gets a 404. A scenario still reads it, so a flow can poll `DEPROVISIONING` and `DEPROVISIONED`.
+- **Package.** `fast-json-patch` is a CommonJS package. Import it with a default import (`import jsonPatch from 'fast-json-patch'`), because Node cannot read its named exports. The unit tests (Vitest) did not show this. Running the compiled server did.
+- **Not done:** list and search responses (they return the spec example and do not contain the created resources), a limit on the number of resources, and a way to start Folly with resources that already exist.
 
 ## Open questions
 
-- Should the resource store apply to every catalog operation, or only to the operations in flows and to a list of resources in the configuration?
+- Should a search or list response contain the resources of the store? The filters and the paging of the real API would need support.
+- Should Folly accept a list of resources that exist when it starts (a file), for tests that read before they create?
 - A failure outcome fails the step every time. A client that retries after a 5xx never succeeds. Should a failure be temporary (for example `failTimes: 2`, then the step succeeds)?
 - A failure response is the spec example for the status code. These examples do not describe the real cause, and some operations document no useful failure status. Should a scenario be able to set the failure body?
 - A scenario is strict: a request that is not the next expected step gets a 422. A real client can add requests that the flow does not list, for example a refresh read before an update. Does Folly need a tolerant mode for extra read requests (GET) that do not change the scenario?

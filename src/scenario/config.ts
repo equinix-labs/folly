@@ -24,6 +24,8 @@ export interface FollyConfig {
   file: string;
   /** Spec directory, relative to the configuration file. */
   specs?: string;
+  /** Keep the resources that clients create (default: true). */
+  stateful?: boolean;
   scenarios: ScenarioConfig[];
 }
 
@@ -51,7 +53,8 @@ export function parseConfig(text: string, file: string): FollyConfig {
   const unknownKeys = (where: string, o: Obj, allowed: string[]) => {
     for (const k of Object.keys(o)) if (!allowed.includes(k)) problems.push(`${where}: unknown key "${k}"`);
   };
-  unknownKeys('config', raw, ['specs', 'scenarios']);
+  unknownKeys('config', raw, ['specs', 'stateful', 'scenarios']);
+  if (raw.stateful !== undefined && typeof raw.stateful !== 'boolean') problems.push('config: "stateful" must be true or false');
 
   const base = dirname(file);
   const scenarios: ScenarioConfig[] = [];
@@ -115,7 +118,12 @@ export function parseConfig(text: string, file: string): FollyConfig {
   }
   if (typeof raw.specs !== 'undefined' && typeof raw.specs !== 'string') problems.push('config: "specs" must be a string');
   if (problems.length) throw new ScenarioError(`${file} is not a valid Folly configuration`, problems);
-  return { file, ...(typeof raw.specs === 'string' ? { specs: resolve(base, raw.specs) } : {}), scenarios };
+  return {
+    file,
+    ...(typeof raw.specs === 'string' ? { specs: resolve(base, raw.specs) } : {}),
+    ...(typeof raw.stateful === 'boolean' ? { stateful: raw.stateful } : {}),
+    scenarios,
+  };
 }
 
 export async function loadConfig(path: string): Promise<FollyConfig> {

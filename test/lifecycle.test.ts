@@ -111,20 +111,20 @@ describe.skipIf(!haveCatalog)('failure outcomes of cloudRouterLifecycle on the c
   const json = { 'content-type': 'application/json' };
 
   // Every step of the workflow, in order. `failure` is the default failure status of the operation.
-  const steps: Array<{ key: string; failure: number; request: (auth: Record<string, string>) => GatewayRequest; ok: number }> = [
+  const steps: Array<{ key: string; failure: number; request: (auth: Record<string, string>, id: string) => GatewayRequest; ok: number }> = [
     { key: 'provisionCloudRouter.createRouter', failure: 400, ok: 200, request: (a) => ({ method: 'POST', path: '/fabric/v4/routers', headers: { ...a, ...json }, body: createBody }) },
-    { key: 'provisionCloudRouter.waitProvisioned', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
-    { key: 'provisionCloudRouter.readRouter', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
-    { key: 'updateCloudRouterName.waitReady', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    { key: 'provisionCloudRouter.waitProvisioned', failure: 404, ok: 200, request: (a, id) => ({ method: 'GET', path: `/fabric/v4/routers/${id}`, headers: a }) },
+    { key: 'provisionCloudRouter.readRouter', failure: 404, ok: 200, request: (a, id) => ({ method: 'GET', path: `/fabric/v4/routers/${id}`, headers: a }) },
+    { key: 'updateCloudRouterName.waitReady', failure: 404, ok: 200, request: (a, id) => ({ method: 'GET', path: `/fabric/v4/routers/${id}`, headers: a }) },
     {
       key: 'updateCloudRouterName.patchName',
       failure: 400,
       ok: 200,
-      request: (a) => ({ method: 'PATCH', path: `/fabric/v4/routers/${routerId}`, headers: { ...a, 'content-type': 'application/json-patch+json' }, body: [{ op: 'replace', path: '/name', value: 'renamed' }] }),
+      request: (a, id) => ({ method: 'PATCH', path: `/fabric/v4/routers/${id}`, headers: { ...a, 'content-type': 'application/json-patch+json' }, body: [{ op: 'replace', path: '/name', value: 'renamed' }] }),
     },
-    { key: 'updateCloudRouterName.waitUpdated', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
-    { key: 'deprovisionCloudRouter.deleteRouter', failure: 400, ok: 204, request: (a) => ({ method: 'DELETE', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
-    { key: 'deprovisionCloudRouter.waitDeprovisioned', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
+    { key: 'updateCloudRouterName.waitUpdated', failure: 404, ok: 200, request: (a, id) => ({ method: 'GET', path: `/fabric/v4/routers/${id}`, headers: a }) },
+    { key: 'deprovisionCloudRouter.deleteRouter', failure: 400, ok: 204, request: (a, id) => ({ method: 'DELETE', path: `/fabric/v4/routers/${id}`, headers: a }) },
+    { key: 'deprovisionCloudRouter.waitDeprovisioned', failure: 404, ok: 200, request: (a, id) => ({ method: 'GET', path: `/fabric/v4/routers/${id}`, headers: a }) },
   ];
 
   const config = (failAt: string) => `
@@ -159,13 +159,18 @@ scenarios:
     });
     const auth = { authorization: `Bearer ${(JSON.parse(tokenRes.body as string) as { access_token: string }).access_token}` };
 
-    // the steps before the failing step succeed
-    for (const before of steps.slice(0, index)) expect((await send(before.request(auth))).status, before.key).toBe(before.ok);
+    // the steps before the failing step succeed. The create step returns the id of the new router.
+    let id = routerId;
+    for (const before of steps.slice(0, index)) {
+      const res = await send(before.request(auth, id));
+      expect(res.status, before.key).toBe(before.ok);
+      if (before.key.endsWith('createRouter')) id = (JSON.parse(res.body as string) as { uuid: string }).uuid;
+    }
 
     // the failing step fails with the status of the operation, and keeps failing
     const step = steps[index] as (typeof steps)[number];
     for (let i = 0; i < 2; i++) {
-      const res = await send(step.request(auth));
+      const res = await send(step.request(auth, id));
       expect(res.status).toBe(step.failure);
       expect(JSON.parse(res.body as string)).toEqual(expect.arrayContaining([expect.objectContaining({ errorCode: expect.stringMatching(/^EQ-\d{7}$/) })]));
     }
@@ -174,8 +179,8 @@ scenarios:
     // When the next step calls the same operation, the client gets the failure again.
     const after = steps[index + 1];
     if (after) {
-      const same = after.request(auth).method === step.request(auth).method;
-      expect((await send(after.request(auth))).status).toBe(same ? step.failure : 422);
+      const same = after.request(auth, id).method === step.request(auth, id).method;
+      expect((await send(after.request(auth, id))).status).toBe(same ? step.failure : 422);
     }
   });
 });

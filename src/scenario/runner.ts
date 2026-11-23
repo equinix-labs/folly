@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { DiagnosticSeverity } from '@stoplight/types';
 import { UNAUTHORIZED, UNPROCESSABLE_ENTITY, VIOLATIONS } from '@stoplight/prism-http';
 import { problemFromTemplate, serialize } from '../http-response.js';
+import { extractPathParams } from '../path.js';
 import type { GatewayResponse } from '../http-response.js';
 import type { LogFn } from '../log.js';
 import { validateResponse } from '../prism.js';
-import type { IHttpOperation, IHttpRequest, PrismResult } from '../prism.js';
+import type { IHttpOperation, IHttpRequest, IHttpResponse, PrismResult } from '../prism.js';
+import type { ShapeResult } from '../state/store.js';
 import type { Payload } from './arazzo.js';
 import { ScenarioError } from './errors.js';
 import { UNKNOWN, evaluateValue, matchValue, writePointer } from './expressions.js';
@@ -34,6 +36,8 @@ export class TokenStore {
 export interface ScenarioHost {
   /** Ask Prism for the mock response with this status code. Prism also validates the request. */
   mock(specName: string, request: IHttpRequest, code: number): Promise<PrismResult>;
+  /** Build the body from the resources of this run, if the operation is an operation on a resource. */
+  shape?(specName: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, violations: (body: unknown) => number): ShapeResult | undefined;
 }
 
 export interface ScenarioInit {
@@ -56,17 +60,6 @@ export interface ScenarioInit {
 function header(request: IHttpRequest, name: string): string | undefined {
   const key = Object.keys(request.headers ?? {}).find((k) => k.toLowerCase() === name.toLowerCase());
   return key === undefined ? undefined : (request.headers as Record<string, string>)[key];
-}
-
-function extractPathParams(template: string, path: string): Record<string, string> {
-  const t = template.split('/');
-  const p = path.split('/');
-  const out: Record<string, string> = {};
-  t.forEach((seg, i) => {
-    const m = /^\{([^}]+)\}$/.exec(seg);
-    if (m && p[i] !== undefined) out[m[1] as string] = decodeURIComponent(p[i] as string);
-  });
-  return out;
 }
 
 function requestContext(op: IHttpOperation, request: IHttpRequest): NonNullable<EvalContext['request']> {
@@ -270,6 +263,13 @@ export class Scenario {
     const { prism } = checked;
 
     let body: unknown = structuredClone(prism.response.body);
+    let commit = () => {};
+    const shaped = this.init.host.shape?.(specName, op, request, { ...prism.response, body }, (b) => validateResponse(item.operation, { ...prism.response, body: b }).length);
+    if (shaped && 'invalid' in shaped) return this.unexpected(shaped.invalid);
+    if (shaped && 'body' in shaped) {
+      body = shaped.body;
+      commit = shaped.commit;
+    }
     if (sets.length && (typeof body !== 'object' || body === null)) body = {};
     for (const { pointer, value } of sets) writePointer(body, pointer, value);
     let token: string | undefined;
@@ -287,6 +287,7 @@ export class Scenario {
       });
     }
 
+    commit();
     this.init.log('info', `scenario ${this.name}: ${item.key} -> ${status}${waiting ? ' (keep waiting)' : ''}`);
     if (waiting) {
       (this.loopState.get(item.key) as { count: number }).count++;

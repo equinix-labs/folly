@@ -133,6 +133,7 @@ A YAML file lists scenarios. Each scenario selects one Arazzo workflow. The toke
 
 ```yaml
 specs: ../specs             # the directory that `folly sync` wrote, relative to this file
+# stateful: false           # optional: do not keep the resources that clients create
 scenarios:
   - name: auth
     flow: ../flows/common/authenticate.arazzo.yaml
@@ -185,9 +186,27 @@ Rules for scenarios:
 
 ### How responses are produced
 
-For an operation that no scenario uses, Folly sends the example response that the spec gives for the first success status, through Prism. Every call returns the same body.
+Folly builds a response in three steps:
 
-For an operation in a scenario, Folly starts from the same Prism response and then sets the fields that the flow names: the status code, `state`, and the values that a criterion copies from the request or from an earlier step (`$request.*`, `$steps.*.outputs.*`). The values in the flows make the responses consistent inside one workflow run. Folly keeps no resources between runs or between workflows. Two create calls therefore return the same `uuid`, and a GET for any `uuid` returns the spec example. Resource state that is consistent for a whole Folly run is planned (see `DEVELOPMENT.md`).
+1. **Prism** gives the example response that the spec has for the status code.
+2. **The resource store** makes the response consistent for the whole run of Folly (see below).
+3. **A scenario**, if one owns the operation, sets the status code and the fields that the flow names (`state`, and the values that a criterion copies from the request or from an earlier step).
+
+An operation that no scenario uses goes through steps 1 and 2 only.
+
+**Resources of a run.** Folly keeps the resources that clients create, in memory, until it stops:
+
+| Request | Response |
+|---|---|
+| A create (`POST` to a collection) | A new resource. Folly generates a new id (a new UUID for an id with the `uuid` format) and writes it in the links of the body (`href`). The values that the request sent replace the values of the example. The values that the request did not send come from the example. |
+| A read of one resource | The stored values, the same as the create response (and as the last change). An id that Folly did not create gets the 404 that the spec documents. |
+| `PATCH` | A JSON Patch (an array) or a merge patch (an object) changes the stored resource. A patch that cannot be applied gets a 422. |
+| `PUT` | The values of the request replace the stored values. |
+| `DELETE` | The resource is gone. A later read gets the 404. (In a scenario, the flow decides what a read returns, for example `DEPROVISIONING`.) |
+
+Folly finds the resource types in the specs. A type is a `POST` operation on a collection path (`/routers`) that returns a JSON body, and exactly one path with one more path parameter (`/routers/{routerId}`) that has a `GET`, `PUT`, `PATCH`, or `DELETE`. A path with only a `POST` (for example a file upload to a device) is not a resource. At startup Folly asks Prism for a sample of each success response of the create operation, and it uses the first status whose body has an id property: the property whose value ends the `href` of the body, or `uuid`, or `id`. This matters for an operation that documents more than one success status. Folly then answers a create with that status (for example 201 or 202), because the other status can describe the request and not the resource. A type for which Folly finds no id property keeps no resources, and every operation on it returns the spec example. Folly logs these types at startup. Responses that list resources (a search, or a `GET` of a collection) are not made from the store yet.
+
+For a type that Folly keeps, a resource that was not created in this run does not exist: a read of an unknown id gets the documented 404. Set `stateful: false` in the configuration file to turn the store off. Every response is then the spec example, plus what a scenario sets.
 
 ### Validation behavior
 

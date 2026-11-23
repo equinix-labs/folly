@@ -1,11 +1,12 @@
-import { NO_PATH_MATCHED_ERROR, ProblemJsonError } from '@stoplight/prism-http';
-import { lowerCaseKeys, serialize } from './http-response.js';
+import { NOT_FOUND, NO_PATH_MATCHED_ERROR, ProblemJsonError, UNPROCESSABLE_ENTITY } from '@stoplight/prism-http';
+import { lowerCaseKeys, problemFromTemplate, serialize } from './http-response.js';
 import type { GatewayResponse } from './http-response.js';
 import type { LogFn } from './log.js';
-import { createPrism, defaultPrismConfig, loadOperations } from './prism.js';
+import { createPrism, defaultPrismConfig, loadOperations, validateResponse } from './prism.js';
 import type { IHttpOperation, IHttpRequest } from './prism.js';
 import type { FollyConfig } from './scenario/config.js';
 import { ScenarioEngine } from './scenario/engine.js';
+import { ResourceStore, discoverKinds } from './state/store.js';
 
 export type { GatewayResponse, LogFn };
 
@@ -22,6 +23,8 @@ export interface GatewayOptions {
   config?: FollyConfig;
   /** For tests: the clock for time-based loops. */
   now?: () => number;
+  /** Keep the resources that clients create, so that later responses match (default: true). */
+  stateful?: boolean;
 }
 
 export interface GatewayRequest {
@@ -75,6 +78,7 @@ export class Gateway {
   private readonly prism = createPrism();
 
   private engine?: ScenarioEngine;
+  private store?: ResourceStore;
 
   private constructor(
     private readonly routes: Route[],
@@ -107,6 +111,22 @@ export class Gateway {
     }
     if (conflicts.length) throw new Error(`Specs overlap:\n${conflicts.map((c) => `  - ${c}`).join('\n')}`);
     const gateway = new Gateway(routes, operationsByName, log);
+    if (options.stateful !== false) {
+      const kinds = [...operationsByName].flatMap(([name, ops]) => discoverKinds(name, ops));
+      // A sample of the create response, without validation of the request, shows which property holds the id.
+      gateway.store = await ResourceStore.create(
+        kinds,
+        async (kind, status) => {
+          const sample = await gateway.prism.request(
+            operationsByName.get(kind.specName) ?? [],
+            { method: 'post', url: { path: kind.collectionPath.replace(/\{[^}]+\}/g, 'x') }, headers: {} },
+            { ...defaultPrismConfig, validateRequest: false, checkSecurity: false, mock: { dynamic: false, code: status } },
+          );
+          return sample.ok ? sample.response.body : undefined;
+        },
+        (message) => log('info', message),
+      );
+    }
     if (options.config?.scenarios.length) {
       gateway.engine = await ScenarioEngine.create(
         options.config,
@@ -115,12 +135,18 @@ export class Gateway {
           operationsOf: (name) => operationsByName.get(name) ?? [],
           mock: (specName, request, code) =>
             gateway.prism.request(operationsByName.get(specName) ?? [], request, { ...defaultPrismConfig, mock: { dynamic: false, code } }),
+          shape: (specName, op, request, response, violations) => gateway.store?.shape(specName, op, request, response, { scenario: true, violations }),
         },
         log,
         options.now,
       );
     }
     return gateway;
+  }
+
+  /** The number of resource types that the store keeps. */
+  get resourceKindCount(): number {
+    return this.store?.kinds.length ?? 0;
   }
 
   get operationCount(): number {
@@ -174,7 +200,13 @@ export class Gateway {
       return out;
     }
 
-    const result = await this.prism.request(operations, prismRequest);
+    let result = await this.prism.request(operations, prismRequest);
+    // An operation can document more than one success status. A create must answer with the status that has the resource.
+    const createStatus = operation ? this.store?.createStatus(route.spec.name, operation) : undefined;
+    if (result.ok && createStatus !== undefined && result.response.statusCode !== createStatus && result.response.statusCode < 300 && result.validations.input.length === 0) {
+      const again = await this.prism.request(operations, prismRequest, { ...defaultPrismConfig, mock: { dynamic: false, code: createStatus } });
+      if (again.ok) result = again;
+    }
     if (!result.ok) {
       const { error } = result;
       this.log('info', `${label} -> ${error.status} (${route.spec.name}: ${error.name.split('#').pop()})`);
@@ -185,7 +217,8 @@ export class Gateway {
       };
     }
 
-    const { response, validations } = result;
+    let { response } = result;
+    const { validations } = result;
     this.log('info', `${label} -> ${response.statusCode} (${route.spec.name})`);
     if (validations.input.length) {
       this.log('warn', `${label}: the request does not match ${route.spec.name}`, validations.input);
@@ -196,6 +229,32 @@ export class Gateway {
       this.log('warn', `${label}: the response from ${route.spec.name} does not match its own schema`, validations.output);
     }
 
+    // Resources of this run: a create makes a new resource, and a read, an update, and a delete use it.
+    const shaped = operation
+      ? this.store?.shape(route.spec.name, operation, prismRequest, response, {
+          scenario: false,
+          violations: (body) => validateResponse(operation, { ...response, body }).length,
+        })
+      : undefined;
+    if (shaped && 'notFound' in shaped) {
+      this.log('info', `${label} -> 404 (no such resource)`);
+      return this.notFound(route.spec.name, prismRequest, `The resource ${request.path} does not exist.`);
+    }
+    if (shaped && 'invalid' in shaped) {
+      this.log('info', `${label} -> 422 (${shaped.invalid})`);
+      return problemFromTemplate(UNPROCESSABLE_ENTITY, shaped.invalid);
+    }
+    if (shaped) {
+      shaped.commit();
+      response = { ...response, body: shaped.body };
+    }
     return serialize(response);
+  }
+
+  /** The 404 that the spec documents for the operation, or a generated 404. */
+  private async notFound(specName: string, request: IHttpRequest, detail: string): Promise<GatewayResponse> {
+    const documented = await this.prism.request(this.operations.get(specName) ?? [], request, { ...defaultPrismConfig, mock: { dynamic: false, code: 404 } });
+    if (documented.ok && documented.response.statusCode === 404) return serialize(documented.response);
+    return problemFromTemplate(NOT_FOUND, detail);
   }
 }

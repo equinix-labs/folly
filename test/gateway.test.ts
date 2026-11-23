@@ -17,9 +17,11 @@ const auth = { authorization: 'Bearer test-token' };
 
 type Log = Array<{ level: string; message: string; details?: unknown }>;
 
+// The tests for Prism behavior use stateful: false. Then a read of an id that nobody created gets the spec example.
+// test/state.test.ts tests the resources of a run.
 async function setup() {
   const log: Log = [];
-  const gateway = await Gateway.create([pets, toys], (level, message, details) => log.push({ level, message, details }));
+  const gateway = await Gateway.create([pets, toys], (level, message, details) => log.push({ level, message, details }), { stateful: false });
   return { gateway, log };
 }
 

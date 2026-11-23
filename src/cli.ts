@@ -70,7 +70,7 @@ async function main(argv: string[]): Promise<number> {
         const line = `${new Date().toISOString()} ${level} ${message}`;
         if (level === 'warn') console.error(details === undefined ? line : `${line} ${JSON.stringify(details)}`);
         else console.log(line);
-      }, config ? { config } : {});
+      }, { ...(config ? { config } : {}), ...(config?.stateful !== undefined ? { stateful: config.stateful } : {}) });
       const server = createHttpServer(gateway);
       const port = Number(values.port);
       await new Promise<void>((resolve, reject) => {
@@ -78,7 +78,7 @@ async function main(argv: string[]): Promise<number> {
         server.listen(port, values.host as string, resolve);
       });
       console.log(
-        `Loaded ${selected.length} specs (${gateway.operationCount} operations) in ${Math.round(performance.now() - started)} ms. ` +
+        `Loaded ${selected.length} specs (${gateway.operationCount} operations, ${gateway.resourceKindCount} resource types) in ${Math.round(performance.now() - started)} ms. ` +
           `Listening on http://${values.host}:${port}`,
       );
       await new Promise<void>((resolve) => {
