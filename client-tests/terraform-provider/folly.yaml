@@ -1,0 +1,26 @@
+# Scenarios for the Terraform provider test (cloud_router_test.go).
+# The provider waits at least 30 seconds before it polls, so the loops are short.
+specs: ../../specs
+
+scenarios:
+  - name: auth
+    flow: ../../flows/common/authenticate.arazzo.yaml
+    workflow: authenticate
+
+  - name: cloud-router
+    flow: ../../flows/fabric-cloud-router.arazzo.yaml
+    workflow: cloudRouterLifecycle
+    auth: auth
+    inputs:               # Folly checks that the provider sends these values
+      name: test-router
+      newName: test-router-renamed
+      packageCode: LAB
+      metroCode: AM
+      projectId: 44f4c4f8-2f39-494e-838c-d8e640591be5
+      accountNumber: 201257
+      notificationEmails: [test@example.com]
+    loops:
+      provisionCloudRouter.waitProvisioned: { iterations: 1 }
+      updateCloudRouterName.waitReady: { iterations: 0 }
+      updateCloudRouterName.waitUpdated: { duration: 25s }
+      deprovisionCloudRouter.waitDeprovisioned: { iterations: 1 }

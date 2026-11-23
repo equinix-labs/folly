@@ -7,6 +7,8 @@ export const UNKNOWN = Symbol('unknown');
 export type Expr =
   | { kind: 'statusCode' }
   | { kind: 'responseBody'; pointer: string }
+  | { kind: 'requestBody'; pointer: string }
+  | { kind: 'requestParam'; in: 'path' | 'query' | 'header'; name: string }
   | { kind: 'input'; name: string }
   | { kind: 'stepOutput'; stepId: string; name: string }
   | { kind: 'output'; name: string };
@@ -22,6 +24,8 @@ export interface EvalContext {
   stepOutput(stepId: string, name: string): unknown;
   output(name: string): unknown;
   response?: { status: number; body: unknown };
+  /** The request of the step that Folly answers now. Header names are in lower case. */
+  request?: { body: unknown; path: Record<string, string>; query: Record<string, string | string[]>; headers: Record<string, string> };
 }
 
 export function parseExpression(text: string): Expr {
@@ -29,6 +33,10 @@ export function parseExpression(text: string): Expr {
   if (t === '$statusCode') return { kind: 'statusCode' };
   let m = /^\$response\.body(?:#(\/.*)?)?$/.exec(t);
   if (m) return { kind: 'responseBody', pointer: m[1] ?? '' };
+  m = /^\$request\.body(?:#(\/.*)?)?$/.exec(t);
+  if (m) return { kind: 'requestBody', pointer: m[1] ?? '' };
+  m = /^\$request\.(path|query|header)\.([A-Za-z0-9_-]+)$/.exec(t);
+  if (m) return { kind: 'requestParam', in: m[1] as 'path' | 'query' | 'header', name: m[2] as string };
   m = /^\$inputs\.([A-Za-z0-9_-]+)$/.exec(t);
   if (m) return { kind: 'input', name: m[1] as string };
   m = /^\$steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)$/.exec(t);
@@ -93,6 +101,14 @@ export function evaluate(expr: Expr, ctx: EvalContext): unknown {
       return ctx.response ? ctx.response.status : UNKNOWN;
     case 'responseBody':
       return ctx.response ? readPointer(ctx.response.body, expr.pointer) : UNKNOWN;
+    case 'requestBody':
+      return ctx.request ? readPointer(ctx.request.body, expr.pointer) : UNKNOWN;
+    case 'requestParam': {
+      if (!ctx.request) return UNKNOWN;
+      const source = expr.in === 'path' ? ctx.request.path : expr.in === 'query' ? ctx.request.query : ctx.request.headers;
+      const value = source[expr.in === 'header' ? expr.name.toLowerCase() : expr.name];
+      return value === undefined ? UNKNOWN : value;
+    }
     case 'input':
       return ctx.input(expr.name);
     case 'stepOutput':

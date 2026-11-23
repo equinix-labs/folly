@@ -69,6 +69,12 @@ function extractPathParams(template: string, path: string): Record<string, strin
   return out;
 }
 
+function requestContext(op: IHttpOperation, request: IHttpRequest): NonNullable<EvalContext['request']> {
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(request.headers ?? {})) headers[k.toLowerCase()] = String(v);
+  return { body: request.body, path: extractPathParams(op.path, request.url.path), query: request.url.query ?? {}, headers };
+}
+
 function constraints(conditions: Condition[], ctx: EvalContext): { status: number; sets: Array<{ pointer: string; value: unknown }> } {
   let status = 0;
   const sets: Array<{ pointer: string; value: unknown }> = [];
@@ -241,7 +247,7 @@ export class Scenario {
       if (token === undefined || !this.init.requireTokensFrom.has(token)) return this.unauthorized(specName, request);
     }
 
-    const ctx = contextFor(item.instance);
+    const ctx = contextFor(item.instance, undefined, requestContext(op, request));
     const mismatches = this.checkRequest(item, request, ctx);
     if (mismatches.length) return this.unexpected(`The request does not match the step ${item.key} of the scenario "${this.name}".`, mismatches);
 
@@ -286,7 +292,7 @@ export class Scenario {
       (this.loopState.get(item.key) as { count: number }).count++;
     } else {
       if (token !== undefined) this.init.issueTokensTo?.add(token);
-      const out = contextFor(item.instance, { status, body });
+      const out = contextFor(item.instance, { status, body }, requestContext(op, request));
       const outputs: Record<string, unknown> = {};
       for (const [name, parsed] of Object.entries(item.step.outputs)) {
         const v = evaluateValue(parsed, out);

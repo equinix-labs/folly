@@ -116,7 +116,7 @@ Folly acts as the server side of the workflow. The Arazzo document describes wha
 | `outputs` | Folly records the values from the response that it sent. Later steps use them. |
 | `retryAfter`, `retryLimit` | Ignored. Folly does not wait, and it makes no assumption about how many polls the client sends in a given time. |
 
-Supported conditions: `$statusCode == <number>` and `$response.body#/<json-pointer> == <literal | $inputs.* | $steps.*.outputs.*>`. Each criteria list must contain a `$statusCode` condition for a status that the operation documents. Folly refuses to start, and names the problem, when a workflow uses anything else: `goto` or `end` actions, `onSuccess`, `operationPath`, other criteria types, other operators, or other runtime expressions.
+Supported conditions: `$statusCode == <number>` and `$response.body#/<json-pointer> == <literal | $inputs.* | $steps.*.outputs.* | $request.*>`. `$request.body#/<json-pointer>` and `$request.path.<name>`, `$request.query.<name>`, `$request.header.<name>` read the request that the client sent. A criterion such as `$response.body#/name == $request.body#/name` makes the mock echo the value, and a step output such as `name: $request.body#/name` lets a later criterion echo it again. Real clients need this: a client can compare the API response with its own configuration. Each criteria list must contain a `$statusCode` condition for a status that the operation documents. Folly refuses to start, and names the problem, when a workflow uses anything else: `goto` or `end` actions, `onSuccess`, `operationPath`, other criteria types, other operators, or other runtime expressions.
 
 What the client gets:
 
@@ -183,6 +183,12 @@ Rules for scenarios:
   - `failAt` can be absent when the workflow has one step. A failure outcome on the token scenario makes every token call fail, so the client never gets a token. This tests how the client handles a failed login.
   - Folly still checks the request before it sends a failure response, as for any step.
 
+### How responses are produced
+
+For an operation that no scenario uses, Folly sends the example response that the spec gives for the first success status, through Prism. Every call returns the same body.
+
+For an operation in a scenario, Folly starts from the same Prism response and then sets the fields that the flow names: the status code, `state`, and the values that a criterion copies from the request or from an earlier step (`$request.*`, `$steps.*.outputs.*`). The values in the flows make the responses consistent inside one workflow run. Folly keeps no resources between runs or between workflows. Two create calls therefore return the same `uuid`, and a GET for any `uuid` returns the spec example. Resource state that is consistent for a whole Folly run is planned (see `DEVELOPMENT.md`).
+
 ### Validation behavior
 
 Folly uses Prism for validation. Prism behaves as follows:
@@ -191,5 +197,9 @@ Folly uses Prism for validation. Prism behaves as follows:
 - **Invalid response.** In mock mode Prism only reports a violation in `validations.output`. It still sends the response. Folly does the same for a response that comes straight from the spec examples: it sends the response and logs a warning. Some catalog examples do not match their own schema, and the client must still get a response. Folly also validates a response that it builds itself (a scenario changes the body, see "How Folly reads an Arazzo workflow"). A violation in such a response means that the flow or the spec has an error. Folly then sends Prism's `VIOLATIONS` problem-details response (status 500) with the violations, and logs them.
 - **Unknown path.** Prism returns a 404 error (`NO_PATH_MATCHED_ERROR`).
 - There is no warn mode and no 418 response.
+
+## Client tests
+
+`client-tests/` holds tests that run real API clients against Folly. `npm run test:terraform-provider` runs the code of the Equinix Terraform provider (the version in `client-tests/terraform-provider/PROVIDER_REF`) against the Cloud Router flows. The test needs Go and the specs from `folly sync`. It clones the provider source, starts Folly once for each case (`folly.yaml` is the success case, and `folly.<case>.yaml` is a failure case), and runs the Go tests. The success case takes about four minutes, because the provider waits 30 seconds before each poll.
 
 [^1]: https://en.wikipedia.org/wiki/Folly

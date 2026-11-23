@@ -313,7 +313,7 @@ ${steps}`;
     ['a jsonpath criterion', step('        successCriteria:\n          - { condition: "$[0]", context: $response.body, type: jsonpath }\n'), /not supported/],
     ['an operator that is not ==', step('        successCriteria:\n          - condition: $statusCode >= 200\n'), /not supported/],
     ['operationPath', '      - stepId: s\n        operationPath: "{$sourceDescriptions.api.url}#/paths/~1x/get"\n', /operationPath is not supported/],
-    ['a request expression', step('        parameters:\n          - { name: a, in: header, value: $request.header.X }\n'), /not supported/],
+    ['an expression that is not supported', step('        parameters:\n          - { name: a, in: header, value: $url }\n'), /not supported/],
   ])('rejects %s', (_label, steps, message) => {
     expect(() => parseArazzo(doc(steps), 'x.yaml')).toThrow(message);
   });
@@ -336,7 +336,9 @@ describe('expressions', () => {
     expect(parseExpression('$response.body#/a/b')).toEqual({ kind: 'responseBody', pointer: '/a/b' });
     expect(parseExpression('$inputs.name')).toEqual({ kind: 'input', name: 'name' });
     expect(parseExpression('$steps.a.outputs.id')).toEqual({ kind: 'stepOutput', stepId: 'a', name: 'id' });
-    expect(() => parseExpression('$request.header.X')).toThrow(/not supported/);
+    expect(parseExpression('$request.body#/a/0')).toEqual({ kind: 'requestBody', pointer: '/a/0' });
+    expect(parseExpression('$request.header.X-Id')).toEqual({ kind: 'requestParam', in: 'header', name: 'X-Id' });
+    expect(() => parseExpression('$url')).toThrow(/not supported/);
   });
 
   it('evaluates a template only when every part is known', () => {
@@ -358,6 +360,17 @@ describe('expressions', () => {
     const c = ctx({ input: () => ['a@b.test'] });
     expect(matchValue(parseValue('$inputs.emails'), ['a@b.test'], c)).toEqual({ ok: true });
     expect(matchValue(parseValue('$inputs.emails'), ['x@b.test'], c)).toMatchObject({ ok: false });
+  });
+
+  it('reads the request of the step that Folly answers', () => {
+    const request = { body: [{ value: 'new' }], path: { id: '7' }, query: { page: '2' }, headers: { 'x-id': 'abc' } };
+    const c = ctx({ request });
+    expect(evaluate(parseExpression('$request.body#/0/value'), c)).toBe('new');
+    expect(evaluate(parseExpression('$request.path.id'), c)).toBe('7');
+    expect(evaluate(parseExpression('$request.query.page'), c)).toBe('2');
+    expect(evaluate(parseExpression('$request.header.X-Id'), c)).toBe('abc'); // header names are not case sensitive
+    expect(evaluate(parseExpression('$request.body#/1/value'), c)).toBe(UNKNOWN);
+    expect(evaluate(parseExpression('$request.body#/0/value'), ctx())).toBe(UNKNOWN); // no request in this context
   });
 
   it('reads and writes JSON pointers', () => {

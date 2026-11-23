@@ -62,7 +62,9 @@ describe.skipIf(!haveCatalog)('cloudRouterLifecycle on the catalog specs', () =>
 
     // wait until provisioned: 3 x "keep waiting", then done
     expect([await state(id), await state(id), await state(id), await state(id)]).toEqual(['PROVISIONING', 'PROVISIONING', 'PROVISIONING', 'PROVISIONED']);
-    expect(body(await send(router(id))).uuid).toBe(id); // the read after create
+    const read = body(await send(router(id))); // the read after create
+    expect(read).toMatchObject({ uuid: id, name: 'test-router', state: 'PROVISIONED', package: { code: 'LAB' }, location: { metroCode: 'AM' } });
+    expect(read.notifications).toEqual([{ type: 'ALL', emails: ['test@example.com'] }]); // Folly echoes what the client sent
 
     // the token API can be called in the middle of the workflow, and both tokens work
     const second = body(await send(tokenRequest)).access_token as string;
@@ -82,8 +84,8 @@ describe.skipIf(!haveCatalog)('cloudRouterLifecycle on the catalog specs', () =>
     clock = 60_000;
     expect(await state(id)).toBe('REPROVISIONING');
     clock = 91_001;
-    expect(await state(id)).toBe('PROVISIONED');
-    expect(body(await send(router(id))).name).toBe('test-router-renamed');
+    const updated = body(await send(router(id)));
+    expect(updated).toMatchObject({ state: 'PROVISIONED', name: 'test-router-renamed' }); // the provider fills its state from this response
 
     // delete: 2 x DEPROVISIONING, then DEPROVISIONED
     const deleted = await send({ method: 'DELETE', path: `/fabric/v4/routers/${id}`, headers: auth });
@@ -121,7 +123,6 @@ describe.skipIf(!haveCatalog)('failure outcomes of cloudRouterLifecycle on the c
       request: (a) => ({ method: 'PATCH', path: `/fabric/v4/routers/${routerId}`, headers: { ...a, 'content-type': 'application/json-patch+json' }, body: [{ op: 'replace', path: '/name', value: 'renamed' }] }),
     },
     { key: 'updateCloudRouterName.waitUpdated', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
-    { key: 'updateCloudRouterName.readRouter', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
     { key: 'deprovisionCloudRouter.deleteRouter', failure: 400, ok: 204, request: (a) => ({ method: 'DELETE', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
     { key: 'deprovisionCloudRouter.waitDeprovisioned', failure: 404, ok: 200, request: (a) => ({ method: 'GET', path: `/fabric/v4/routers/${routerId}`, headers: a }) },
   ];

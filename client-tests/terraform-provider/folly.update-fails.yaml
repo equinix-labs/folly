@@ -1,0 +1,17 @@
+# The create call succeeds. The patch call of the update fails with the 400 that the Fabric spec documents.
+specs: ../../specs
+
+scenarios:
+  - name: auth
+    flow: ../../flows/common/authenticate.arazzo.yaml
+    workflow: authenticate
+
+  - name: cloud-router
+    flow: ../../flows/fabric-cloud-router.arazzo.yaml
+    workflow: cloudRouterLifecycle
+    auth: auth
+    outcome: failure
+    failAt: updateCloudRouterName.patchName
+    loops:
+      provisionCloudRouter.waitProvisioned: { iterations: 0 }
+      updateCloudRouterName.waitReady: { iterations: 0 }

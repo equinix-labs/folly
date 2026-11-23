@@ -39,7 +39,7 @@ export interface PlanEnv {
 
 const MAX_DEPTH = 10;
 
-export function contextFor(instance: Instance, response?: { status: number; body: unknown }): EvalContext {
+export function contextFor(instance: Instance, response?: { status: number; body: unknown }, request?: EvalContext['request']): EvalContext {
   return {
     input: (name) => instance.inputs(name),
     stepOutput: (stepId, name) => {
@@ -48,6 +48,7 @@ export function contextFor(instance: Instance, response?: { status: number; body
     },
     output: () => UNKNOWN,
     ...(response ? { response } : {}),
+    ...(request ? { request } : {}),
   };
 }
 

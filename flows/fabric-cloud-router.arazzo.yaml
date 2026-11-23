@@ -11,6 +11,11 @@ info:
     in this file has a retry action. Folly uses that retry action to find the
     loop. Folly ignores retryAfter and retryLimit. They only describe the
     provider. The loop ends when the successCriteria of the step become true.
+    Criteria that compare $response.body with $request.body or with earlier
+    step outputs make the mock echo the values that the client sent. The
+    provider needs this: when it updates a router, it compares the router that
+    the API returns with the Terraform configuration, and it sends one patch
+    operation for each difference.
   version: 0.1.0
 sourceDescriptions:
   - name: fabricV4
@@ -72,8 +77,20 @@ workflows:
                 emails: $inputs.notificationEmails
         successCriteria:
           - condition: $statusCode == 200
+          - condition: $response.body#/name == $request.body#/name
+          - condition: $response.body#/type == $request.body#/type
+          - condition: $response.body#/location/metroCode == $request.body#/location/metroCode
+          - condition: $response.body#/package/code == $request.body#/package/code
+          - condition: $response.body#/project/projectId == $request.body#/project/projectId
+          - condition: $response.body#/notifications == $request.body#/notifications
         outputs:
           routerId: $response.body#/uuid
+          name: $request.body#/name
+          type: $request.body#/type
+          metroCode: $request.body#/location/metroCode
+          packageCode: $request.body#/package/code
+          projectId: $request.body#/project/projectId
+          notifications: $request.body#/notifications
       - stepId: waitProvisioned
         description: >-
           Poll the router. The provider waits 30 seconds before the first poll,
@@ -89,6 +106,8 @@ workflows:
         successCriteria:
           - condition: $statusCode == 200
           - condition: $response.body#/state == 'PROVISIONED'
+          - condition: $response.body#/uuid == $steps.createRouter.outputs.routerId
+          - condition: $response.body#/name == $steps.createRouter.outputs.name
         onFailure:
           - name: routerStillProvisioning
             type: retry
@@ -112,17 +131,30 @@ workflows:
         successCriteria:
           - condition: $statusCode == 200
           - condition: $response.body#/uuid == $steps.createRouter.outputs.routerId
+          - condition: $response.body#/state == 'PROVISIONED'
+          - condition: $response.body#/name == $steps.createRouter.outputs.name
+          - condition: $response.body#/type == $steps.createRouter.outputs.type
+          - condition: $response.body#/location/metroCode == $steps.createRouter.outputs.metroCode
+          - condition: $response.body#/package/code == $steps.createRouter.outputs.packageCode
+          - condition: $response.body#/notifications == $steps.createRouter.outputs.notifications
     outputs:
       routerId: $steps.createRouter.outputs.routerId
+      name: $steps.createRouter.outputs.name
+      packageCode: $steps.createRouter.outputs.packageCode
+      notifications: $steps.createRouter.outputs.notifications
 
   - workflowId: updateCloudRouterName
     summary: Rename a Cloud Router and wait until the change completes.
+    description: >-
+      The inputs name, packageCode, and notifications are the current values of
+      the router. The provider sends one patch operation for each value that
+      differs from its configuration, so the router that the API returns must
+      have the values that the client sent when it created the router.
     inputs:
       type: object
       required:
         - accessToken
         - routerId
-        - newName
       properties:
         accessToken:
           type: string
@@ -130,6 +162,12 @@ workflows:
           type: string
         newName:
           type: string
+        name:
+          type: string
+        packageCode:
+          type: string
+        notifications:
+          type: array
     steps:
       - stepId: waitReady
         description: The provider first waits until the router is PROVISIONED.
@@ -144,6 +182,10 @@ workflows:
         successCriteria:
           - condition: $statusCode == 200
           - condition: $response.body#/state == 'PROVISIONED'
+          - condition: $response.body#/uuid == $inputs.routerId
+          - condition: $response.body#/name == $inputs.name
+          - condition: $response.body#/package/code == $inputs.packageCode
+          - condition: $response.body#/notifications == $inputs.notifications
         onFailure:
           - name: routerNotReady
             type: retry
@@ -170,8 +212,13 @@ workflows:
               value: $inputs.newName
         successCriteria:
           - condition: $statusCode == 200
+        outputs:
+          newName: $request.body#/0/value
       - stepId: waitUpdated
-        description: Poll the router until the state is PROVISIONED again.
+        description: >-
+          Poll the router until the state is PROVISIONED again. The provider
+          fills the Terraform state from the last response and does not read
+          the router again.
         operationId: $sourceDescriptions.fabricV4.getCloudRouterByUuid
         parameters:
           - name: Authorization
@@ -183,6 +230,10 @@ workflows:
         successCriteria:
           - condition: $statusCode == 200
           - condition: $response.body#/state == 'PROVISIONED'
+          - condition: $response.body#/uuid == $inputs.routerId
+          - condition: $response.body#/name == $steps.patchName.outputs.newName
+          - condition: $response.body#/package/code == $inputs.packageCode
+          - condition: $response.body#/notifications == $inputs.notifications
         onFailure:
           - name: routerStillReprovisioning
             type: retry
@@ -191,18 +242,8 @@ workflows:
             criteria:
               - condition: $statusCode == 200
               - condition: $response.body#/state == 'REPROVISIONING'
-      - stepId: readRouter
-        operationId: $sourceDescriptions.fabricV4.getCloudRouterByUuid
-        parameters:
-          - name: Authorization
-            in: header
-            value: Bearer {$inputs.accessToken}
-          - name: routerId
-            in: path
-            value: $inputs.routerId
-        successCriteria:
-          - condition: $statusCode == 200
-          - condition: $response.body#/name == $inputs.newName
+    outputs:
+      name: $steps.patchName.outputs.newName
 
   - workflowId: deprovisionCloudRouter
     summary: Delete a Cloud Router and wait until its state is DEPROVISIONED.
@@ -260,12 +301,6 @@ workflows:
       type: object
       required:
         - accessToken
-        - name
-        - newName
-        - packageCode
-        - metroCode
-        - projectId
-        - notificationEmails
       properties:
         accessToken:
           type: string
@@ -305,6 +340,9 @@ workflows:
             value: $inputs.notificationEmails
         outputs:
           routerId: $outputs.routerId
+          name: $outputs.name
+          packageCode: $outputs.packageCode
+          notifications: $outputs.notifications
       - stepId: rename
         workflowId: $workflows.updateCloudRouterName
         parameters:
@@ -314,6 +352,12 @@ workflows:
             value: $steps.provision.outputs.routerId
           - name: newName
             value: $inputs.newName
+          - name: name
+            value: $steps.provision.outputs.name
+          - name: packageCode
+            value: $steps.provision.outputs.packageCode
+          - name: notifications
+            value: $steps.provision.outputs.notifications
       - stepId: destroy
         workflowId: $workflows.deprovisionCloudRouter
         parameters:
