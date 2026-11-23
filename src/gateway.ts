@@ -1,5 +1,5 @@
 import { NOT_FOUND, NO_PATH_MATCHED_ERROR, ProblemJsonError, UNPROCESSABLE_ENTITY } from '@stoplight/prism-http';
-import { lowerCaseKeys, problemFromTemplate, serialize } from './http-response.js';
+import { absoluteLocation, lowerCaseKeys, problemFromTemplate, serialize } from './http-response.js';
 import type { GatewayResponse } from './http-response.js';
 import type { LogFn } from './log.js';
 import { createPrism, defaultPrismConfig, loadOperations, validateResponse } from './prism.js';
@@ -116,11 +116,15 @@ export class Gateway {
       // A sample of the create response, without validation of the request, shows which property holds the id.
       gateway.store = await ResourceStore.create(
         kinds,
-        async (kind, status) => {
+        async (kind, role, status) => {
+          const operations = operationsByName.get(kind.specName) ?? [];
+          const op = role === 'create' ? kind.createOp : operations.find((o) => o.path === kind.itemPath && o.method === 'get');
+          if (!op) return undefined;
+          const path = (role === 'create' ? kind.collectionPath : kind.itemPath).replace(/\{[^}]+\}/g, 'x');
           const sample = await gateway.prism.request(
-            operationsByName.get(kind.specName) ?? [],
-            { method: 'post', url: { path: kind.collectionPath.replace(/\{[^}]+\}/g, 'x') }, headers: {} },
-            { ...defaultPrismConfig, validateRequest: false, checkSecurity: false, mock: { dynamic: false, code: status } },
+            operations,
+            { method: role === 'create' ? 'post' : 'get', url: { path }, headers: {} },
+            { ...defaultPrismConfig, validateRequest: false, checkSecurity: false, mock: { dynamic: false, ...(status !== undefined ? { code: status } : {}) } },
           );
           return sample.ok ? sample.response.body : undefined;
         },
@@ -135,6 +139,7 @@ export class Gateway {
           operationsOf: (name) => operationsByName.get(name) ?? [],
           mock: (specName, request, code) =>
             gateway.prism.request(operationsByName.get(specName) ?? [], request, { ...defaultPrismConfig, mock: { dynamic: false, code } }),
+          remember: (specName, op, request, response, sets) => gateway.store?.remember(specName, op, request, response, sets),
           shape: (specName, op, request, response, violations) => gateway.store?.shape(specName, op, request, response, { scenario: true, violations }),
         },
         log,
@@ -196,8 +201,11 @@ export class Gateway {
     const scenario = operation ? this.engine?.scenarioFor(route.spec.name, operation) : undefined;
     if (operation && scenario) {
       const out = await scenario.handle(route.spec.name, operation, prismRequest);
-      this.log('info', `${label} -> ${out.status} (scenario ${scenario.name})`);
-      return out;
+      if (out) {
+        this.log('info', `${label} -> ${out.status} (scenario ${scenario.name})`);
+        return out;
+      }
+      // The scenario leaves the request (a read) to the plain path below.
     }
 
     let result = await this.prism.request(operations, prismRequest);
@@ -246,7 +254,7 @@ export class Gateway {
     }
     if (shaped) {
       shaped.commit();
-      response = { ...response, body: shaped.body };
+      response = { ...response, body: shaped.body, headers: { ...response.headers, ...absoluteLocation(shaped.headers, request.headers) } };
     }
     return serialize(response);
   }

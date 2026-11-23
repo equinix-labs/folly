@@ -18,6 +18,8 @@ export interface ScenarioConfig {
   /** For a failure outcome: the status code of the failure response. */
   failWith?: number;
   loops: Record<string, LoopConfig>;
+  /** Answer a read that is not the next step from the store (default: false). */
+  tolerantReads?: boolean;
 }
 
 export interface FollyConfig {
@@ -65,7 +67,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
       problems.push(`${where}: must be a mapping`);
       continue;
     }
-    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'failAt', 'failWith', 'loops']);
+    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'failAt', 'failWith', 'loops', 'tolerantReads']);
     const str = (k: string) => (typeof s[k] === 'string' && s[k] !== '' ? (s[k] as string) : undefined);
     const name = str('name');
     const flow = str('flow');
@@ -101,6 +103,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
         }
       } else problems.push(`${lw}: "iterations" must be a whole number of 0 or more, and "duration" must be a string such as 90s`);
     }
+    if (s.tolerantReads !== undefined && typeof s.tolerantReads !== 'boolean') problems.push(`${where}: "tolerantReads" must be true or false`);
     if (s.inputs !== undefined && !isObj(s.inputs)) problems.push(`${where}.inputs: must be a mapping`);
     if (name && flow && workflow) {
       scenarios.push({
@@ -110,6 +113,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
         ...(str('auth') ? { auth: str('auth') as string } : {}),
         inputs: isObj(s.inputs) ? s.inputs : {},
         outcome: outcome === 'failure' ? 'failure' : 'success',
+        ...(s.tolerantReads === true ? { tolerantReads: true } : {}),
         ...(failAt ? { failAt } : {}),
         ...(typeof s.failWith === 'number' ? { failWith: s.failWith } : {}),
         loops,

@@ -232,6 +232,111 @@ paths:
             application/json:
               schema: { type: object, properties: { fileId: { type: string } } }
               example: { fileId: 329a0bcd-0b2f-4bc5-b875-b506aa4b9730 }
+  /doodads:
+    post:
+      operationId: createDoodad
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string } } }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Doodad' }
+              example: { id: 9a1b2c3d-1111-4222-8333-444455556666, name: example-doodad, state: PROVISIONED }
+  /doodads/{doodadId}:
+    parameters:
+      - name: doodadId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getDoodad
+      responses:
+        '200':
+          description: The doodad
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Doodad' }
+              example: { id: 9a1b2c3d-1111-4222-8333-444455556666, name: example-doodad, state: PROVISIONED }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: D-404, message: No such doodad }
+    delete:
+      operationId: deleteDoodad
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: D-404, message: No such doodad }
+  /gadgets:
+    post:
+      operationId: createGadget
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+                rules: { type: array, items: { type: object, properties: { port: { type: string } } } }
+      responses:
+        '201':
+          description: Created. The body has only the id. The id is in the Location header too.
+          content:
+            application/json:
+              schema: { type: object, properties: { uuid: { type: string, format: uuid } } }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666 }
+  /gadgets/{gadgetId}:
+    parameters:
+      - name: gadgetId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getGadget
+      responses:
+        '200':
+          description: The gadget
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gadget' }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, name: example-gadget, description: an example, rules: [{ port: '1' }], status: ACTIVE }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: G-404, message: No such gadget }
+    put:
+      operationId: replaceGadget
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+                rules: { type: array, items: { type: object, properties: { port: { type: string } } } }
+      responses:
+        '204':
+          description: Replaced
+    delete:
+      operationId: deleteGadget
+      responses:
+        '204':
+          description: Deleted
   /orphans/{orphanId}:
     get:
       operationId: getOrphan
@@ -249,6 +354,27 @@ paths:
               example: { id: fixed }
 components:
   schemas:
+    Gadget:
+      type: object
+      required: [uuid, name]
+      properties:
+        uuid: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        rules: { type: array, items: { type: object, properties: { port: { type: string } } } }
+        status: { type: string, enum: [ACTIVE, INACTIVE] }
+    Doodad:
+      # The state is in an allOf member, as in the Fabric specs.
+      allOf:
+        - type: object
+          required: [id, name]
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+        - type: object
+          required: [state]
+          properties:
+            state: { type: string, enum: [PROVISIONING, PROVISIONED, DEPROVISIONING, DEPROVISIONED] }
     Sprocket:
       type: object
       required: [uuid, name]

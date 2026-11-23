@@ -1,0 +1,18 @@
+# The create call succeeds, and the patch call of the update fails with the 400 that the Fabric spec documents.
+# The acceptance test must fail with that error.
+specs: ../../specs
+
+scenarios:
+  - name: auth
+    flow: ../../flows/common/authenticate.arazzo.yaml
+    workflow: authenticate
+
+  - name: cloud-router
+    flow: ../../flows/fabric-cloud-router.arazzo.yaml
+    workflow: terraformAcceptanceCycle
+    auth: auth
+    outcome: failure
+    failAt: updateCloudRouterName.patchName
+    loops:
+      provisionCloudRouter.waitProvisioned: { iterations: 0 }
+      updateCloudRouterName.waitReady: { iterations: 0 }

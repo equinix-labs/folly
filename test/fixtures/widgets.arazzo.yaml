@@ -1,0 +1,35 @@
+arazzo: 1.0.1
+info:
+  title: Doodads
+  version: 0.0.1
+sourceDescriptions:
+  - name: widgetsApi
+    url: https://example.test/widgets/openapi.yaml
+    type: openapi
+workflows:
+  - workflowId: doodadLifecycle
+    steps:
+      - stepId: createDoodad
+        operationId: $sourceDescriptions.widgetsApi.createDoodad
+        successCriteria:
+          - condition: $statusCode == 201
+          - condition: $response.body#/state == 'PROVISIONING'
+        outputs:
+          id: $response.body#/id
+      - stepId: deleteDoodad
+        operationId: $sourceDescriptions.widgetsApi.deleteDoodad
+        parameters:
+          - name: doodadId
+            in: path
+            value: $steps.createDoodad.outputs.id
+        successCriteria:
+          - condition: $statusCode == 204
+      - stepId: checkDeleted
+        operationId: $sourceDescriptions.widgetsApi.getDoodad
+        parameters:
+          - name: doodadId
+            in: path
+            value: $steps.createDoodad.outputs.id
+        successCriteria:
+          - condition: $statusCode == 200
+          - condition: $response.body#/state == 'DEPROVISIONED'

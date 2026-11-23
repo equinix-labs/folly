@@ -1,0 +1,3 @@
+# Upstream acceptance tests of the Equinix Terraform provider that pass against Folly.
+# One test name for each line. The tests run with TF_ACC=1, the way the provider's CI runs them.
+TestAccCloudRouterCreateOnlyRequiredParameters_PFCR

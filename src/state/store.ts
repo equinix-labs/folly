@@ -2,6 +2,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import jsonPatch from 'fast-json-patch';
 import type { Operation } from 'fast-json-patch';
 import { extractPathParams } from '../path.js';
+import { writePointer } from '../scenario/expressions.js';
 import type { IHttpOperation, IHttpRequest, IHttpResponse } from '../prism.js';
 
 type Obj = Record<string, unknown>;
@@ -27,18 +28,28 @@ export interface ResourceKind {
   idFormat: 'uuid' | 'integer' | 'string';
   /** The `POST` operation that creates a resource. */
   createOp: IHttpOperation;
-  /** The property of the resource that holds the id. Folly finds it in the sample body of the create response. */
+  /** The property of the resource that holds the id. Folly finds it in a sample of the read response (or else the create response). */
   idProperty?: string;
+  /** The property of the create response that holds the id. Some APIs send the id only in the `Location` header. */
+  createIdProperty?: string;
+  /** A sample of the read response (the representation of a resource). The stored resources start from it. */
+  readBase?: Record<string, unknown>;
   /**
    * The status of the create response that has the id property. An operation can document more than
    * one success status, and only one of them (for example 201) is the created resource.
    */
   createStatus?: number;
+  /**
+   * What a delete does when the resource has a state property and the spec lists a deleted state
+   * (for example `state: DEPROVISIONED`). The resource stays readable with that state, as in the real API.
+   * Without it, a deleted resource is gone, and a read gets a 404.
+   */
+  deleteState?: { property: string; value: string };
 }
 
 export type ShapeResult =
-  /** The body to send. Call `commit` when Folly sends the response. */
-  | { body: unknown; commit: () => void }
+  /** The body to send, and headers to add. Call `commit` when Folly sends the response. */
+  | { body: unknown; commit: () => void; headers?: Record<string, string> }
   /** No such resource. */
   | { notFound: true }
   /** The request cannot change the resource, for example a patch with a path that does not exist. */
@@ -72,6 +83,32 @@ function paramFormat(operations: IHttpOperation[], itemPath: string, name: strin
   return 'string';
 }
 
+/** States that mean "deleted", best first. */
+const DELETED_STATES = [/^DEPROVISIONED$/i, /^DELETED$/i, /^TERMINATED$/i, /^REMOVED$/i, /^DECOMMISSIONED$/i, /^CANCEL+ED$/i];
+
+type JsonSchema = { properties?: Record<string, JsonSchema & { enum?: unknown[] }>; allOf?: JsonSchema[]; enum?: unknown[] };
+
+/** The properties of a schema, with the properties of its `allOf` members. */
+function schemaProperties(schema: JsonSchema | undefined): Record<string, JsonSchema & { enum?: unknown[] }> {
+  if (!schema) return {};
+  return Object.assign({}, ...(schema.allOf ?? []).map(schemaProperties), schema.properties ?? {});
+}
+
+/** Find a state property of the resource, and the value that the spec lists for a deleted resource. */
+function deleteStateOf(operations: IHttpOperation[], itemPath: string): ResourceKind['deleteState'] {
+  const get = operations.find((o) => o.path === itemPath && o.method === 'get');
+  const content = get?.responses.find((r) => /^2/.test(r.code))?.contents?.find((c) => c.mediaType.includes('json'));
+  const properties = schemaProperties(content?.schema as JsonSchema | undefined);
+  for (const property of ['state', 'status']) {
+    const values = (properties[property]?.enum ?? []).filter((v): v is string => typeof v === 'string');
+    for (const pattern of DELETED_STATES) {
+      const value = values.find((v) => pattern.test(v));
+      if (value) return { property, value };
+    }
+  }
+  return undefined;
+}
+
 /** Find the collections that a POST operation fills, and that have an item path with one parameter. */
 export function discoverKinds(specName: string, operations: IHttpOperation[]): ResourceKind[] {
   const kinds: ResourceKind[] = [];
@@ -89,7 +126,16 @@ export function discoverKinds(specName: string, operations: IHttpOperation[]): R
     if (itemPaths.size !== 1) continue; // none, or more than one: Folly cannot tell which one is the resource
     const itemPath = [...itemPaths][0] as string;
     const idParam = itemPath.slice(create.path.length + 2, -1);
-    kinds.push({ specName, collectionPath: create.path, itemPath, idParam, idFormat: paramFormat(operations, itemPath, idParam), createOp: create });
+    const deleteState = deleteStateOf(operations, itemPath);
+    kinds.push({
+      specName,
+      collectionPath: create.path,
+      itemPath,
+      idParam,
+      idFormat: paramFormat(operations, itemPath, idParam),
+      createOp: create,
+      ...(deleteState ? { deleteState } : {}),
+    });
   }
   return kinds;
 }
@@ -109,6 +155,15 @@ function overlay(target: Obj, source: unknown, strict: boolean): Obj {
     if (!(k in target)) {
       if (!strict) target[k] = clone(v);
     } else if (isObj(target[k]) && isObj(v)) overlay(target[k] as Obj, v, strict);
+    else target[k] = clone(v);
+  }
+  return target;
+}
+
+/** Copy the values of `source` into `target`. Objects merge. Other values (and arrays) of `source` replace the values of `target`. */
+function deepMerge(target: Obj, source: Obj): Obj {
+  for (const [k, v] of Object.entries(source)) {
+    if (isObj(v) && isObj(target[k])) deepMerge(target[k] as Obj, v);
     else target[k] = clone(v);
   }
   return target;
@@ -158,26 +213,44 @@ export class ResourceStore {
    */
   static async create(
     kinds: ResourceKind[],
-    sample: (kind: ResourceKind, status: number) => Promise<unknown>,
+    sample: (kind: ResourceKind, role: 'create' | 'read', status?: number) => Promise<unknown>,
     log: (message: string) => void = () => {},
   ): Promise<ResourceStore> {
     const usable: ResourceKind[] = [];
     for (const kind of kinds) {
+      // The read response is the representation of a resource. The create response can be much smaller.
+      const read = await sample(kind, 'read');
+      const readBase = isObj(read) ? read : undefined;
+      const readIdProperty = readBase ? idPropertyOf(kind, readBase) : undefined;
+
       const statuses = kind.createOp.responses
         .filter((r) => /^2\d\d$/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json')))
         .map((r) => Number(r.code))
         .sort((x, y) => x - y);
-      let found: { idProperty: string; createStatus: number } | undefined;
+      let createIdProperty: string | undefined;
+      let createStatus: number | undefined;
       for (const status of statuses) {
-        const body = await sample(kind, status);
-        const idProperty = isObj(body) ? idPropertyOf(kind, body) : undefined;
-        if (idProperty) {
-          found = { idProperty, createStatus: status };
+        const body = await sample(kind, 'create', status);
+        const property = isObj(body) ? idPropertyOf(kind, body) : undefined;
+        if (property) {
+          createIdProperty = property;
+          createStatus = status;
           break;
         }
       }
-      if (found) usable.push({ ...kind, ...found });
-      else log(`${kind.collectionPath}: Folly cannot find the id property in a success response, so it keeps no resources for this path`);
+
+      const idProperty = readIdProperty ?? createIdProperty;
+      if (!idProperty) {
+        log(`${kind.collectionPath}: Folly cannot find the id property in a success response, so it keeps no resources for this path`);
+        continue;
+      }
+      usable.push({
+        ...kind,
+        idProperty,
+        createStatus: createStatus ?? statuses[0],
+        ...(createIdProperty ? { createIdProperty } : {}),
+        ...(readBase ? { readBase } : {}),
+      });
     }
     return new ResourceStore(usable);
   }
@@ -209,6 +282,21 @@ export class ResourceStore {
     return typeof old === 'string' && old.length > 3 ? randomLike(old) : `${kind.idParam}-${this.counter++}`;
   }
 
+  /**
+   * Keep the values that a scenario set in a response (for example `state`) on the stored resource,
+   * so that a later read returns them. `id` is the id of the resource, or undefined to take it from the path.
+   */
+  remember(spec: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, sets: Array<{ pointer: string; value: unknown }>): void {
+    const found = this.roleOf(spec, op);
+    if (!found || sets.length === 0) return;
+    const { kind, role } = found;
+    const fromBody = isObj(response.body) ? response.body[kind.createIdProperty ?? (kind.idProperty as string)] : undefined;
+    const id = role === 'create' ? fromBody : extractPathParams(op.path, request.url.path)[kind.idParam];
+    const resource = id === undefined ? undefined : this.resources.get(kind)?.get(String(id));
+    if (!resource) return;
+    for (const { pointer, value } of sets) writePointer(resource.body, pointer, clone(value));
+  }
+
   /** The number of resources of each kind that Folly keeps now. */
   count(kind: ResourceKind): number {
     return this.resources.get(kind)?.size ?? 0;
@@ -227,32 +315,59 @@ export class ResourceStore {
 
     if (role === 'create') {
       if (!isObj(response.body) || response.statusCode !== kind.createStatus) return undefined;
-      const base = clone(response.body);
       const idProperty = kind.idProperty as string;
-      if (!(idProperty in base)) return undefined;
-      const oldId = base[idProperty];
-      const id = this.newId(kind, oldId);
-      const build = (strict: boolean): Obj => {
-        let body = typeof oldId === 'string' && oldId.length >= 4 ? (rewrite(base, oldId, String(id)) as Obj) : clone(base);
-        body = overlay(body, request.body, strict);
-        body[idProperty] = id;
-        return body;
+      const createBase = clone(response.body);
+      const readBase = kind.readBase ? clone(kind.readBase) : undefined;
+      const oldReadId = readBase?.[idProperty] ?? createBase[idProperty];
+      const oldCreateId = kind.createIdProperty ? createBase[kind.createIdProperty] : undefined;
+      if (oldReadId === undefined && oldCreateId === undefined) return undefined;
+      const id = this.newId(kind, oldReadId ?? oldCreateId);
+
+      const renew = (value: Obj): Obj => {
+        let out: unknown = value;
+        for (const old of new Set([oldReadId, oldCreateId])) {
+          if (typeof old === 'string' && old.length >= 4) out = rewrite(out, old, String(id));
+        }
+        return out as Obj;
       };
-      // Copy all the values of the request. If that adds a schema violation, copy only the properties that the example has.
-      const before = options.violations(base);
-      let body = build(false);
-      if (options.violations(body) > before) body = build(true);
-      return { body: clone(body), commit: () => void store.set(String(id), { body, deleted: false }) };
+      const build = (strict: boolean): { reply: Obj; resource: Obj } => {
+        // The reply is the body of the create response. The resource is the representation that a read returns.
+        // A create response that is only an id stays only an id. The request values go in the resource.
+        const idOnly = Object.keys(createBase).every((k) => k === kind.createIdProperty);
+        const reply = overlay(renew(createBase), request.body, strict || idOnly);
+        if (kind.createIdProperty) reply[kind.createIdProperty] = id;
+        const resource = overlay(deepMerge(readBase ? renew(readBase) : {}, reply), request.body, strict);
+        resource[idProperty] = id;
+        return { reply, resource };
+      };
+      // Copy all values of the request. If that adds a schema violation to the reply, copy only the properties that the example has.
+      const before = options.violations(createBase);
+      let built = build(false);
+      if (options.violations(built.reply) > before) built = build(true);
+      const { reply, resource } = built;
+      // The id of the new resource is in the Location header too (some clients read only that).
+      const location = `${request.url.path.replace(/\/+$/, '')}/${id}`;
+      return { body: clone(reply), headers: { location }, commit: () => void store.set(String(id), { body: resource, deleted: false }) };
     }
 
     const id = extractPathParams(op.path, request.url.path)[kind.idParam];
     const resource = id === undefined ? undefined : store.get(id);
-    if (!resource || (resource.deleted && !options.scenario)) return options.scenario ? undefined : { notFound: true };
+    // A deleted resource is gone, except when the spec has a deleted state: then a read returns the resource with that state.
+    const gone = resource?.deleted && !options.scenario && (!kind.deleteState || role !== 'read');
+    if (!resource || gone) return options.scenario ? undefined : { notFound: true };
     const hasId = isObj(response.body) && (kind.idProperty as string) in response.body;
 
     if (role === 'read') return { body: clone(resource.body), commit: () => {} };
 
-    if (role === 'delete') return { body: response.body, commit: () => void (resource.deleted = true) };
+    if (role === 'delete') {
+      return {
+        body: response.body,
+        commit: () => {
+          resource.deleted = true;
+          if (kind.deleteState) resource.body[kind.deleteState.property] = kind.deleteState.value;
+        },
+      };
+    }
 
     // update (PATCH) and replace (PUT)
     let next: Obj;

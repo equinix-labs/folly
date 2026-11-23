@@ -82,16 +82,16 @@ export function readPointer(doc: unknown, pointer: string): unknown {
   return node;
 }
 
-/** Set a value with a JSON pointer. Missing objects on the path are created. */
+/** Set a value with a JSON pointer. Missing objects on the path are created, and a missing container is an array when the next segment is an index. */
 export function writePointer(doc: unknown, pointer: string, value: unknown): void {
   const segs = pointerSegments(pointer);
   if (segs.length === 0) throw new ScenarioError('Folly cannot replace a whole response body with one value');
   let node = doc as Record<string, unknown>;
-  for (const seg of segs.slice(0, -1)) {
+  segs.slice(0, -1).forEach((seg, i) => {
     const next = node[seg];
-    if (next === null || typeof next !== 'object') node[seg] = {};
+    if (next === null || typeof next !== 'object') node[seg] = /^\d+$/.test(segs[i + 1] as string) ? [] : {};
     node = node[seg] as Record<string, unknown>;
-  }
+  });
   node[segs[segs.length - 1] as string] = value;
 }
 

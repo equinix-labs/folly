@@ -380,6 +380,9 @@ describe('expressions', () => {
     expect(readPointer(doc, '/missing')).toBe(UNKNOWN);
     writePointer(doc, '/n/m', 'v');
     expect((doc as Record<string, unknown>).n).toEqual({ m: 'v' });
+    writePointer(doc, '/list/0/name', 'first'); // a numeric segment makes an array
+    writePointer(doc, '/list/0/id', 1);
+    expect((doc as Record<string, unknown>).list).toEqual([{ name: 'first', id: 1 }]);
   });
 
   it('parses conditions with the == operator only', () => {

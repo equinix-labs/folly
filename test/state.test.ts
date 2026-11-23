@@ -25,7 +25,7 @@ describe('discoverKinds', () => {
   it('finds a collection that a POST fills and that has one item path', async () => {
     const kinds = discoverKinds('widgets', await loadOperations(widgets.path));
     // /gizmos has an item path, and Folly checks the id property later. /uploads has an item path with only a POST: it is not a resource.
-    expect(kinds.map((k) => k.collectionPath)).toEqual(['/widgets', '/gizmos', '/sprockets']);
+    expect(kinds.map((k) => k.collectionPath)).toEqual(['/widgets', '/gizmos', '/sprockets', '/doodads', '/gadgets']);
     expect(kinds[0]).toMatchObject({ specName: 'widgets', collectionPath: '/widgets', itemPath: '/widgets/{widgetId}', idParam: 'widgetId', idFormat: 'uuid' });
   });
 
@@ -196,6 +196,60 @@ describe('update, replace, and delete', () => {
     expect((await get(a.id)).status).toBe(404);
     expect(body(await get(b.id)).name).toBe('b');
     expect((await send({ method: 'DELETE', path: `/widgets/${a.id}` })).status).toBe(404);
+  });
+});
+
+describe('an API whose create response has only the id', () => {
+  const host = { host: '127.0.0.1:4010' };
+
+  it('returns the id in the body and in an absolute Location header', async () => {
+    const { send, body } = await start();
+    const res = await send({ method: 'POST', path: '/gadgets', headers: { ...json, ...host }, body: { name: 'mine' } });
+    expect(res.status).toBe(201);
+    expect(Object.keys(body(res))).toEqual(['uuid']);
+    expect(body(res).uuid).toMatch(UUID);
+    expect(res.headers.location).toBe(`http://127.0.0.1:4010/gadgets/${body(res).uuid}`);
+  });
+
+  it('returns the values of the request in a read, on top of the read example', async () => {
+    const { send, body } = await start();
+    const created = body(await send({ method: 'POST', path: '/gadgets', headers: json, body: { name: 'mine', description: 'my gadget', rules: [{ port: '22' }, { port: '80' }] } }));
+    const read = body(await send({ method: 'GET', path: `/gadgets/${created.uuid}` }));
+    expect(read).toEqual({ uuid: created.uuid, name: 'mine', description: 'my gadget', rules: [{ port: '22' }, { port: '80' }], status: 'ACTIVE' });
+  });
+
+  it('changes the stored values with a PUT that has no response body', async () => {
+    const { send, body } = await start();
+    const created = body(await send({ method: 'POST', path: '/gadgets', headers: json, body: { name: 'old', description: 'd' } }));
+    const put = await send({ method: 'PUT', path: `/gadgets/${created.uuid}`, headers: json, body: { name: 'new', rules: [{ port: '443' }] } });
+    expect(put.status).toBe(204);
+    expect(body(await send({ method: 'GET', path: `/gadgets/${created.uuid}` }))).toMatchObject({ name: 'new', description: 'd', rules: [{ port: '443' }] });
+  });
+
+  it('removes a deleted resource when the spec has no deleted state', async () => {
+    const { send, body } = await start();
+    const created = body(await send({ method: 'POST', path: '/gadgets', headers: json, body: { name: 'x' } }));
+    expect((await send({ method: 'DELETE', path: `/gadgets/${created.uuid}` })).status).toBe(204);
+    expect((await send({ method: 'GET', path: `/gadgets/${created.uuid}` })).status).toBe(404);
+  });
+});
+
+describe('delete with a deleted state in the spec', () => {
+  it('keeps the resource readable with the deleted state, and a second delete gets a 404', async () => {
+    const { send, body } = await start();
+    const created = body(await send({ method: 'POST', path: '/doodads', headers: json, body: { name: 'mine' } }));
+    expect(created.state).toBe('PROVISIONED');
+    expect((await send({ method: 'DELETE', path: `/doodads/${created.id}` })).status).toBe(204);
+    const read = await send({ method: 'GET', path: `/doodads/${created.id}` });
+    expect(read.status).toBe(200);
+    expect(body(read)).toMatchObject({ id: created.id, name: 'mine', state: 'DEPROVISIONED' });
+    expect((await send({ method: 'DELETE', path: `/doodads/${created.id}` })).status).toBe(404);
+  });
+
+  it('finds the deleted state in the spec, and none when the spec has no deleted-like value', async () => {
+    const kinds = discoverKinds('widgets', await loadOperations(widgets.path));
+    expect(kinds.find((k) => k.collectionPath === '/doodads')?.deleteState).toEqual({ property: 'state', value: 'DEPROVISIONED' });
+    expect(kinds.find((k) => k.collectionPath === '/widgets')?.deleteState).toBeUndefined(); // ACTIVE, GONE
   });
 });
 

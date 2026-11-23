@@ -40,3 +40,10 @@ export function problemFromTemplate(
     body: JSON.stringify(ProblemJsonError.toProblemJson(error)),
   };
 }
+
+/** Make a `Location` path absolute with the host of the request, so that a client can use it as a URL. */
+export function absoluteLocation(headers: Record<string, string> | undefined, requestHeaders: Record<string, string> | undefined): Record<string, string> {
+  if (!headers?.location) return headers ?? {};
+  const host = Object.entries(requestHeaders ?? {}).find(([k]) => k.toLowerCase() === 'host')?.[1];
+  return { ...headers, location: host ? `http://${host}${headers.location}` : headers.location };
+}

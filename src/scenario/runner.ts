@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DiagnosticSeverity } from '@stoplight/types';
 import { UNAUTHORIZED, UNPROCESSABLE_ENTITY, VIOLATIONS } from '@stoplight/prism-http';
-import { problemFromTemplate, serialize } from '../http-response.js';
+import { absoluteLocation, problemFromTemplate, serialize } from '../http-response.js';
 import { extractPathParams } from '../path.js';
 import type { GatewayResponse } from '../http-response.js';
 import type { LogFn } from '../log.js';
@@ -38,6 +38,8 @@ export interface ScenarioHost {
   mock(specName: string, request: IHttpRequest, code: number): Promise<PrismResult>;
   /** Build the body from the resources of this run, if the operation is an operation on a resource. */
   shape?(specName: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, violations: (body: unknown) => number): ShapeResult | undefined;
+  /** Keep the values that the scenario set in a response on the stored resource. */
+  remember?(specName: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, sets: Array<{ pointer: string; value: unknown }>): void;
 }
 
 export interface ScenarioInit {
@@ -52,6 +54,11 @@ export interface ScenarioInit {
   requireTokensFrom?: TokenStore;
   /** Put a new token in each response of the token step, and add it to this store. */
   issueTokensTo?: TokenStore;
+  /**
+   * Answer a read (`GET`) that is not the next step from the resources of the store, without a change
+   * of the scenario. A test framework can send reads that the flow does not list.
+   */
+  tolerantReads?: boolean;
   host: ScenarioHost;
   now: () => number;
   log: LogFn;
@@ -225,13 +232,19 @@ export class Scenario {
     return serialize(prism.response);
   }
 
-  async handle(specName: string, op: IHttpOperation, request: IHttpRequest): Promise<GatewayResponse> {
+  /** Returns undefined when the scenario leaves the request to the plain gateway (a tolerated read). */
+  async handle(specName: string, op: IHttpOperation, request: IHttpRequest): Promise<GatewayResponse | undefined> {
     if (this.finished()) {
       if (this.init.repeatable) this.reset();
+      else if (this.init.tolerantReads && op.method === 'get') return undefined;
       else return this.unexpected(`The workflow of the scenario "${this.name}" has finished. Folly expects no more requests for it.`);
     }
     const item = this.plan[this.pos] as StepItem;
     if (item.specName !== specName || item.operation.iid !== op.iid) {
+      if (this.init.tolerantReads && op.method === 'get') {
+        this.init.log('info', `scenario ${this.name}: ${op.iid} is not the next step (${item.key}). A read is answered from the store.`);
+        return undefined;
+      }
       return this.unexpected(`The scenario "${this.name}" expects ${item.operation.iid} (${item.key}), and it received ${op.iid}.`);
     }
 
@@ -264,11 +277,13 @@ export class Scenario {
 
     let body: unknown = structuredClone(prism.response.body);
     let commit = () => {};
+    let extraHeaders: Record<string, string> = {};
     const shaped = this.init.host.shape?.(specName, op, request, { ...prism.response, body }, (b) => validateResponse(item.operation, { ...prism.response, body: b }).length);
     if (shaped && 'invalid' in shaped) return this.unexpected(shaped.invalid);
     if (shaped && 'body' in shaped) {
       body = shaped.body;
       commit = shaped.commit;
+      extraHeaders = absoluteLocation(shaped.headers, request.headers);
     }
     if (sets.length && (typeof body !== 'object' || body === null)) body = {};
     for (const { pointer, value } of sets) writePointer(body, pointer, value);
@@ -278,7 +293,7 @@ export class Scenario {
       writePointer(body, this.tokenStep.pointer, token);
     }
 
-    const response = { statusCode: status, headers: prism.response.headers ?? {}, body };
+    const response = { statusCode: status, headers: { ...prism.response.headers, ...extraHeaders }, body };
     const violations = validateResponse(item.operation, response);
     if (violations.length) {
       this.init.log('warn', `scenario ${this.name}: the response for ${item.key} does not match the spec of ${specName}`, violations);
@@ -288,6 +303,7 @@ export class Scenario {
     }
 
     commit();
+    this.init.host.remember?.(specName, op, request, response, sets);
     this.init.log('info', `scenario ${this.name}: ${item.key} -> ${status}${waiting ? ' (keep waiting)' : ''}`);
     if (waiting) {
       (this.loopState.get(item.key) as { count: number }).count++;

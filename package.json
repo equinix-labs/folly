@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "folly": "tsc -p tsconfig.build.json && node dist/cli.js",
-    "test:terraform-provider": "npm run build && node scripts/client-test.mjs terraform-provider"
+    "test:terraform-provider": "npm run build && node scripts/client-test.mjs terraform-provider",
+    "test:terraform-acceptance": "npm run build && node scripts/client-test.mjs terraform-provider --acceptance"
   },
   "dependencies": {
     "@stoplight/prism-core": "5.16.0",

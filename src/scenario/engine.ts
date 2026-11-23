@@ -68,6 +68,7 @@ export class ScenarioEngine {
           loops: c.loops,
           ...(c.outcome === 'failure' ? { failure: { ...(c.failAt ? { key: c.failAt } : {}), ...(c.failWith ? { status: c.failWith } : {}) } } : {}),
           repeatable,
+          ...(c.tolerantReads ? { tolerantReads: true } : {}),
           ...(authStore ? { requireTokensFrom: authStore } : {}),
           ...(issuers.has(c.name) ? { issueTokensTo: issuers.get(c.name) as TokenStore } : {}),
           host,

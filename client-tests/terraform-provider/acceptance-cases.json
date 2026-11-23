@@ -1,0 +1,5 @@
+{
+  "success": { "config": "acceptance.yaml", "expect": "pass" },
+  "create-fails": { "config": "acceptance.create-fails.yaml", "expect": "fail", "message": "EQ-3040028" },
+  "update-fails": { "config": "acceptance.update-fails.yaml", "expect": "fail", "message": "EQ-3040054" }
+}

@@ -100,6 +100,7 @@ folly serve [--out specs] [--only fabricv4,accesstokenv1] [--port 4010] [--host 
 - `sync` downloads the specs. `--only` limits it to the named APIs.
 - `check` compares the files in the spec directory with the lock file. It uses no network. It fails if a file is missing or changed.
 - `serve` loads the specs, checks them against the lock file, and starts the mock server. `--config <file>` adds scenarios. It uses no network. It listens on `127.0.0.1` unless you set `--host`. Point the client at it: the Terraform provider uses the `endpoint` argument (`EQUINIX_API_ENDPOINT`) for the API and `sts_endpoint` for STS. Folly logs each request and each Prism violation.
+- `GET /__folly/health` answers 200 when Folly is ready. A CI job can wait for it.
 - Responses that Folly sends for an invalid request or an unknown path are Prism problem-details responses. A path that no loaded spec describes gets a 404.
 
 ### How Folly reads an Arazzo workflow
@@ -163,6 +164,7 @@ Start the server with `folly serve --config examples/cloud-router.folly.yaml`. F
 Rules for scenarios:
 - **Auth scenario.** A workflow with one step and no loop repeats. The client can call the token endpoint any number of times, at any time, and Folly answers each call. The token step must have an output `accessToken: $response.body#/<field>`. Folly puts a new, unique token in that field of each response.
 - **`auth:` binding.** If a scenario has `auth: <name>`, every request for that scenario must carry a bearer token that the named scenario issued. Any issued token is valid, so a client can get a new token between two steps. If `auth:` is absent, Folly accepts any bearer token that Prism's security check accepts. This covers a client that uses a static token.
+- **Tolerant reads.** A scenario with `tolerantReads: true` answers a `GET` that is not the next step from the resource store, and the scenario does not move on. A test framework can send reads that the flow does not list (for example a refresh between the steps of a test). Without it, Folly answers 422 for such a read when the flow lists the operation. A write that is not the next step always gets the 422.
 - **One owner for each operation.** Several scenarios can be active at the same time. An operation (method and path) can belong to only one scenario. If two scenarios use the same operation, Folly refuses to start. An operation that no scenario uses gets the plain Prism response from the spec examples.
 - **Loops.** `loops` has one entry for every polling step, named `<workflowId>.<stepId>`. Folly refuses to start if an entry is missing or names a step that does not poll. There is no default, so a loop cannot run for ever by accident. An entry has one of two forms:
   - `iterations: N`: the client receives N "keep waiting" responses and then the "done" response, and Folly counts requests only. `iterations: 0` answers "done" at once.
@@ -194,7 +196,7 @@ Folly builds a response in three steps:
 
 An operation that no scenario uses goes through steps 1 and 2 only.
 
-**Resources of a run.** Folly keeps the resources that clients create, in memory, until it stops:
+**Resources of a run.** Folly keeps the resources that clients create, in memory, until it stops. A resource also keeps the values that a scenario sets in a response (the `state`, for example), so a later read returns the state that the client last saw:
 
 | Request | Response |
 |---|---|
@@ -208,6 +210,8 @@ Folly finds the resource types in the specs. A type is a `POST` operation on a c
 
 For a type that Folly keeps, a resource that was not created in this run does not exist: a read of an unknown id gets the documented 404. Set `stateful: false` in the configuration file to turn the store off. Every response is then the spec example, plus what a scenario sets.
 
+A criterion can also set a value that the real API computes and the request does not carry, for example `$response.body#/changeLog/createdBy == 'folly'`. This is the way to give a test the values that it checks. A path with a number (`#/accounts/0/accountName`) creates an array. Folly checks the response against the spec, so a value that the spec does not allow (for example a status that is not in the enum) makes Folly answer with a 500 problem response and log the violation. Properties that the spec does not list are allowed, so a flow can also write the shape that a real client reads when the spec differs from the real API.
+
 ### Validation behavior
 
 Folly uses Prism for validation. Prism behaves as follows:
@@ -219,6 +223,9 @@ Folly uses Prism for validation. Prism behaves as follows:
 
 ## Client tests
 
-`client-tests/` holds tests that run real API clients against Folly. `npm run test:terraform-provider` runs the code of the Equinix Terraform provider (the version in `client-tests/terraform-provider/PROVIDER_REF`) against the Cloud Router flows. The test needs Go and the specs from `folly sync`. It clones the provider source, starts Folly once for each case (`folly.yaml` is the success case, and `folly.<case>.yaml` is a failure case), and runs the Go tests. The success case takes about four minutes, because the provider waits 30 seconds before each poll.
+`client-tests/` holds tests that run real API clients against Folly. Both need Go and the specs from `folly sync`. The script clones the provider source at the version in `client-tests/terraform-provider/PROVIDER_REF`, and it starts Folly for each run.
+
+- `npm run test:terraform-provider` runs the code of the Equinix Terraform provider against the Cloud Router flows. It calls the create, update, and delete functions of `equinix_fabric_cloud_router`. It runs Folly once for each case (`folly.yaml` is the success case, and `folly.<case>.yaml` is a failure case). The success case takes about four minutes, because the provider waits 30 seconds before each poll.
+- `npm run test:terraform-acceptance` runs the upstream acceptance test of the provider that `client-tests/terraform-provider/acceptance-tests.txt` lists. It runs it the way the provider's CI does: `TF_ACC=1 go test`, with `EQUINIX_API_ENDPOINT` pointing at Folly. Folly runs the scenarios of each case in `acceptance-cases.json`: the success case (the token scenario and the `terraformAcceptanceCycle` flow with polling loops), and two failure cases. A failure case passes when the test fails with the error that the scenario sends. The runner prints the scenario trace of each case. The test framework downloads the Terraform CLI on its first run.
 
 [^1]: https://en.wikipedia.org/wiki/Folly

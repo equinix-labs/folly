@@ -1,0 +1,26 @@
+# Scenarios for the upstream acceptance test TestAccCloudRouterCreateOnlyRequiredParameters_PFCR.
+# The values in `inputs` are the values of that test. Folly checks that the provider sends them.
+specs: ../../specs
+
+scenarios:
+  - name: auth
+    flow: ../../flows/common/authenticate.arazzo.yaml
+    workflow: authenticate
+
+  - name: cloud-router
+    flow: ../../flows/fabric-cloud-router.arazzo.yaml
+    workflow: terraformAcceptanceCycle
+    auth: auth
+    inputs:
+      name: fcr_acctest_PFCR
+      newName: fcr_update_PFCR
+      packageCode: STANDARD
+      metroCode: SV
+      projectId: 33ec651f-cc99-48e0-94d3-47466899cdc7
+      accountNumber: 201257
+      notificationEmails: [test@equinix.com, test1@equinix.com]
+    loops:
+      provisionCloudRouter.waitProvisioned: { iterations: 2 }
+      updateCloudRouterName.waitReady: { iterations: 0 }
+      updateCloudRouterName.waitUpdated: { duration: 25s }
+      deprovisionCloudRouter.waitDeprovisioned: { iterations: 1 }
