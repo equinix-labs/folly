@@ -68,6 +68,14 @@ export interface ShapeOptions {
 interface Resource {
   body: Obj;
   deleted: boolean;
+  /** Starts at 1. Each update or replace adds 1. A response with a documented ETag header carries it. */
+  revision: number;
+}
+
+/** The ETag header of a response, when the spec documents one: the revision of the resource. */
+function etagHeader(response: IHttpResponse, resource: Resource, revision = resource.revision): Record<string, string> | undefined {
+  const name = Object.keys(response.headers ?? {}).find((k) => k.toLowerCase() === 'etag');
+  return name === undefined ? undefined : { [name]: String(revision) };
 }
 
 /** `{name}` and `[name]` become the same key for every concrete path. */
@@ -347,7 +355,7 @@ export class ResourceStore {
       const { reply, resource } = built;
       // The id of the new resource is in the Location header too (some clients read only that).
       const location = `${request.url.path.replace(/\/+$/, '')}/${id}`;
-      return { body: clone(reply), headers: { location }, commit: () => void store.set(String(id), { body: resource, deleted: false }) };
+      return { body: clone(reply), headers: { location }, commit: () => void store.set(String(id), { body: resource, deleted: false, revision: 1 }) };
     }
 
     const id = extractPathParams(op.path, request.url.path)[kind.idParam];
@@ -357,7 +365,8 @@ export class ResourceStore {
     if (!resource || gone) return options.scenario ? undefined : { notFound: true };
     const hasId = isObj(response.body) && (kind.idProperty as string) in response.body;
 
-    if (role === 'read') return { body: clone(resource.body), commit: () => {} };
+    const etag = etagHeader(response, resource);
+    if (role === 'read') return { body: clone(resource.body), ...(etag ? { headers: etag } : {}), commit: () => {} };
 
     if (role === 'delete') {
       return {
@@ -381,6 +390,14 @@ export class ResourceStore {
     else if (role === 'replace' && isObj(request.body)) next = overlay(clone(resource.body), request.body, false);
     else return undefined;
     next[kind.idProperty as string] = resource.body[kind.idProperty as string];
-    return { body: hasId ? clone(next) : response.body, commit: () => void (resource.body = next) };
+    const changed = etagHeader(response, resource, resource.revision + 1);
+    return {
+      body: hasId ? clone(next) : response.body,
+      ...(changed ? { headers: changed } : {}),
+      commit: () => {
+        resource.body = next;
+        resource.revision++;
+      },
+    };
   }
 }

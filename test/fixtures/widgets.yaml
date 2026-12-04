@@ -52,6 +52,10 @@ paths:
       responses:
         '200':
           description: The widget
+          headers:
+            ETag:
+              description: The version of the widget
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Widget' }
@@ -109,6 +113,10 @@ paths:
       responses:
         '200':
           description: The widget
+          headers:
+            ETag:
+              description: The version of the widget
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Widget' }

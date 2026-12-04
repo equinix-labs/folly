@@ -21,6 +21,18 @@ async function start(options = {}) {
   return { gateway, log, send, body, create, get };
 }
 
+describe('ETag', () => {
+  it('sends the revision of the resource in the ETag header, when the spec documents the header', async () => {
+    const { create, get, send, body } = await start();
+    const id = body(await create({ name: 'a' })).id;
+    expect((await get(id)).headers?.etag).toBe('1');
+    const replaced = await send({ method: 'PUT', path: `/widgets/${id}`, headers: json, body: { name: 'b' } });
+    expect(replaced.headers?.etag).toBe('2');
+    expect((await get(id)).headers?.etag).toBe('2');
+    expect(body(await get(id)).name).toBe('b');
+  });
+});
+
 describe('discoverKinds', () => {
   it('finds a collection that a POST fills and that has one item path', async () => {
     const kinds = discoverKinds('widgets', await loadOperations(widgets.path));
