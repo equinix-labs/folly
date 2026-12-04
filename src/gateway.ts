@@ -198,15 +198,12 @@ export class Gateway {
     };
 
     const operation = route.operations.find((o) => o.method === method);
-    const scenario = operation ? this.engine?.scenarioFor(route.spec.name, operation) : undefined;
-    if (operation && scenario) {
-      const out = await scenario.handle(route.spec.name, operation, prismRequest);
-      if (out) {
-        this.log('info', `${label} -> ${out.status} (scenario ${scenario.name})`);
-        return out;
-      }
-      // The scenario leaves the request (a read) to the plain path below.
+    const routed = operation ? await this.engine?.route(route.spec.name, operation, prismRequest) : undefined;
+    if (routed?.response) {
+      this.log('info', `${label} -> ${routed.response.status} (scenario ${routed.scenario})`);
+      return routed.response;
     }
+    // Otherwise no scenario uses the operation, or the scenario leaves the request (a tolerated read) to the plain path below.
 
     let result = await this.prism.request(operations, prismRequest);
     // An operation can document more than one success status. A create must answer with the status that has the resource.

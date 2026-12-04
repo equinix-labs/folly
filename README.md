@@ -123,9 +123,9 @@ What the client gets:
 
 | Request | Response |
 |---|---|
-| The next expected request | The planned response. The scenario moves on, except while a loop answers "keep waiting". |
+| The next expected request of a run, or a create request that starts a run | The planned response. The run moves on, except while a loop answers "keep waiting". |
 | A request that is not valid for the spec | Prism's response for that request (see "Validation behavior"). The scenario does not move on. |
-| A wrong operation, a wrong value that Folly knows, or a call after the workflow has finished | The 422 problem-details response that Prism generates (`UNPROCESSABLE_ENTITY`), with the differences in `validation`. The scenario does not move on. |
+| A wrong operation, a wrong value that Folly knows, an id that no run owns, a create request that no `match` rule accepts, or a call after the workflow has finished | The 422 problem-details response that Prism generates (`UNPROCESSABLE_ENTITY`), with the differences in `validation`. No run moves on. |
 | A bearer token that the `auth` scenario did not issue | The documented 401 of the operation, or a generated 401. |
 
 ### Scenario configuration
@@ -165,7 +165,22 @@ Rules for scenarios:
 - **Auth scenario.** A workflow with one step and no loop repeats. The client can call the token endpoint any number of times, at any time, and Folly answers each call. The token step must have an output `accessToken: $response.body#/<field>`. Folly puts a new, unique token in that field of each response.
 - **`auth:` binding.** If a scenario has `auth: <name>`, every request for that scenario must carry a bearer token that the named scenario issued. Any issued token is valid, so a client can get a new token between two steps. If `auth:` is absent, Folly accepts any bearer token that Prism's security check accepts. This covers a client that uses a static token.
 - **Tolerant reads.** A scenario with `tolerantReads: true` answers a `GET` that is not the next step from the resource store, and the scenario does not move on. A test framework can send reads that the flow does not list (for example a refresh between the steps of a test). Without it, Folly answers 422 for such a read when the flow lists the operation. A write that is not the next step always gets the 422.
-- **One owner for each operation.** Several scenarios can be active at the same time. An operation (method and path) can belong to only one scenario. If two scenarios use the same operation, Folly refuses to start. An operation that no scenario uses gets the plain Prism response from the spec examples.
+- **Runs.** A scenario is a template. Each create request that it accepts starts a **run** of its workflow, and a run has its own position, its own loop counters, and its own step outputs. Many runs can be active at the same time, so several clients (for example the tests of a test suite that run in parallel) can use one Folly. A request after the first goes to the run that expects it: the id in the path, and the other values that the flow knows, tell the runs apart. A run that has finished is removed, and the next create request starts a new run.
+- **`match`.** An operation (method and path) can belong to only one scenario, unless every scenario that uses it has a `match` rule. The rule says which create request starts a run of the scenario. It can test values of the request body (JSON pointers), the query, and the headers:
+
+  ```yaml
+  - name: network
+    workflow: networkLifecycle
+    match:
+      body: { /name: Ipwan_tf_acc_PFCR }
+  - name: network-mixed
+    workflow: networkCreateDestroy
+    match:
+      body: { /name: Tf_Network_PFCR }
+  ```
+
+  If no scenario accepts a create request, Folly answers 422 and names the rule that each scenario did not meet. Folly refuses to start when two scenarios share an operation and one of them has no `match`. An operation that no scenario uses gets the plain Prism response from the spec examples.
+- **Steps that tie to a run.** Every step after the first needs a path parameter with a value from an earlier step or an input (for example `$steps.createRouter.outputs.routerId`). Without it Folly cannot tell which run the request belongs to, and it refuses to start. A workflow with one step and no loop (a token request, or a data source) needs none: it has no runs to tell apart.
 - **Loops.** `loops` has one entry for every polling step, named `<workflowId>.<stepId>`. Folly refuses to start if an entry is missing or names a step that does not poll. There is no default, so a loop cannot run for ever by accident. An entry has one of two forms:
   - `iterations: N`: the client receives N "keep waiting" responses and then the "done" response, and Folly counts requests only. `iterations: 0` answers "done" at once.
   - `duration: <time>` (for example `90s`): the client receives "keep waiting" responses until the time has passed, and then the "done" response. The time starts at the first request to the polling step. Folly does not predict or check how many requests arrive in that time.

@@ -1,0 +1,20 @@
+arazzo: 1.0.1
+info:
+  title: A workflow with a step that nothing ties to a run
+  version: 0.0.1
+sourceDescriptions:
+  - name: jobsApi
+    url: https://example.test/jobs/openapi.yaml
+    type: openapi
+workflows:
+  - workflowId: untied
+    steps:
+      - stepId: first
+        operationId: $sourceDescriptions.jobsApi.createJob
+        successCriteria:
+          - condition: $statusCode == 200
+      - stepId: second
+        description: This request has no path parameter. Folly cannot tell which run it belongs to.
+        operationId: $sourceDescriptions.jobsApi.createJob
+        successCriteria:
+          - condition: $statusCode == 200

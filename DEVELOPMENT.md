@@ -64,6 +64,19 @@ Two behaviors came from this work:
 - **A delete keeps the resource readable.** The provider waits for the state `DEPROVISIONED` after a delete, and it treats a 404 as an error. The store now sets the deleted state that the spec lists (`state` or `status` with a value such as `DEPROVISIONED`, `DELETED`, or `CANCELLED`) and keeps the resource readable. 26 of the 48 resource types have such a value. A type without one still gets a 404 after a delete.
 - **Server-computed values are missing.** Anything that the real API computes and the request does not carry (the region of a metro, for example) has the value of the spec example. Options: a small reference data file (for example `metros`), or rules in the configuration that set values when a condition on the request holds.
 
+## Runs of a scenario
+
+Implemented in `src/scenario/runner.ts` (`Scenario`, `Run`) and `src/scenario/engine.ts` (`route`). A `Scenario` is a template with static analysis (loops, failure, token step). A `Run` holds the state of one execution: the plan, the position, and the loop counters. Routing of a request:
+
+1. A run that expects the request gets it (`Scenario.accepts`: the operation of the current step, and no mismatch with the values that the flow knows, which include the ids from earlier steps).
+2. A request that is the first step of a workflow starts a run of the scenario that satisfies `match` (the first one in the configuration order).
+3. A read that no run expects goes to the store, in a scenario with `tolerantReads`.
+4. Anything else gets a 422. With one active run Folly gives the message of that run. Otherwise it lists what each run expects.
+
+A run is kept after the first request that moves it on, and removed when it finishes. A request that does not move a new run on (an invalid request, a failure outcome at the first step) leaves no run, so a failing create fails each time.
+
+A scenario is checked at startup: a step after the first must have a path parameter that is not a literal, because the id in the path is what ties a request to its run. A scenario with more than one run per resource type is the case that `match` is for. There is no limit on the number of runs.
+
 ## Resource state
 
 Implemented in `src/state/store.ts`. The README describes the behavior for users. Notes for the next developer:
@@ -105,7 +118,6 @@ Provider tests that run against Folly with scenarios (provider `main`, plugin-te
 - A failure outcome fails the step every time. A client that retries after a 5xx never succeeds. Should a failure be temporary (for example `failTimes: 2`, then the step succeeds)?
 - A failure response is the spec example for the status code. These examples do not describe the real cause, and some operations document no useful failure status. Should a scenario be able to set the failure body?
 - A scenario is strict: a request that is not the next expected step gets a 422. A real client can add requests that the flow does not list, for example a refresh read before an update. Does Folly need a tolerant mode for extra read requests (GET) that do not change the scenario?
-- Two clients that run the same workflow at the same time need separate scenario state (sessions). The first version has one state for each scenario.
 - Should an example that violates its own schema stay a warning (Prism behavior, the current choice), or should `folly serve` fail those responses? A failure would make about 11% of the catalog operations unusable until the spec is fixed. A spec audit command (`folly audit`) could list the affected operations.
 - Whether Prism's `dynamic: true` mode or the `exampleKey` option is useful for bodies without examples.
 - Failure cases that the provider handles on purpose. Example: the delete call returns error `EQ-3040055`, and the provider ignores it. Add these as named failure scenarios later.

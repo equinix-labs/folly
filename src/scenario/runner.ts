@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { DiagnosticSeverity } from '@stoplight/types';
 import { UNAUTHORIZED, UNPROCESSABLE_ENTITY, VIOLATIONS } from '@stoplight/prism-http';
 import { absoluteLocation, problemFromTemplate, serialize } from '../http-response.js';
@@ -10,7 +11,7 @@ import type { IHttpOperation, IHttpRequest, IHttpResponse, PrismResult } from '.
 import type { ShapeResult } from '../state/store.js';
 import type { Payload } from './arazzo.js';
 import { ScenarioError } from './errors.js';
-import { UNKNOWN, evaluateValue, matchValue, writePointer } from './expressions.js';
+import { UNKNOWN, evaluateValue, matchValue, readPointer, writePointer } from './expressions.js';
 import type { Condition, EvalContext } from './expressions.js';
 import { contextFor, contextForCall } from './plan.js';
 import type { PlanItem, StepItem } from './plan.js';
@@ -42,11 +43,30 @@ export interface ScenarioHost {
   remember?(specName: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, sets: Array<{ pointer: string; value: unknown }>): void;
 }
 
+/** Which create request starts a run of a template, when several templates start with the same operation. */
+export interface MatchRule {
+  /** JSON pointer in the request body to the value that it must equal. */
+  body?: Record<string, unknown>;
+  query?: Record<string, string>;
+  header?: Record<string, string>;
+}
+
+/** One execution of a workflow: its position in the plan, and its loop counters. */
+export class Run {
+  private static counter = 0;
+  readonly id = ++Run.counter;
+  pos = 0;
+  readonly loopState = new Map<string, { count: number; startedAt: number }>();
+  constructor(public plan: PlanItem[]) {}
+}
+
 export interface ScenarioInit {
   name: string;
   /** Build a fresh plan. Folly calls it again when a repeatable scenario starts over. */
   buildPlan: () => PlanItem[];
   loops: Record<string, LoopConfig>;
+  /** Which create request starts a run. Needed when another scenario starts with the same operation. */
+  match?: MatchRule;
   /** Make the scenario fail. `key` can be left out when the workflow has one step. */
   failure?: { key?: string; status?: number };
   repeatable: boolean;
@@ -99,15 +119,18 @@ export class Scenario {
   readonly requiredLoopKeys: string[];
   /** The step that fails and the status code of its response. */
   readonly failure?: { key: string; status: number };
-  private plan: PlanItem[];
-  private pos = 0;
-  private loopState = new Map<string, { count: number; startedAt: number }>();
+  /** The runs that have started and have not finished. */
+  readonly runs: Run[] = [];
+  /** The number of runs that finished, and the number that started. */
+  finishedRuns = 0;
+  startedRuns = 0;
+  private readonly firstStep?: StepItem;
   private readonly tokenStep?: { key: string; pointer: string };
 
   constructor(private readonly init: ScenarioInit) {
     this.name = init.name;
-    this.plan = init.buildPlan();
-    const steps = this.plan.filter((i): i is StepItem => i.kind === 'step');
+    const steps = init.buildPlan().filter((i): i is StepItem => i.kind === 'step');
+    this.firstStep = steps[0];
     this.owned = new Set(steps.map((s) => `${s.specName}:${s.operation.iid}`));
     this.loopKeys = steps.filter((s) => s.step.retry).map((s) => s.key);
     this.requiredLoopKeys = this.loopKeys;
@@ -152,27 +175,91 @@ export class Scenario {
     if (init.repeatable && (steps.length !== 1 || this.loopKeys.length)) {
       throw new ScenarioError(`The scenario "${this.name}" cannot repeat: only a workflow with one step and no loop can repeat`);
     }
-    this.settle();
+
+    // Several runs of one workflow can be active. A request after the first one must tell Folly which run it belongs to,
+    // and the id of the resource in the path does that. A step without such a value cannot be assigned to a run.
+    for (const s of steps.slice(1)) {
+      if (!s.step.parameters.some((p) => p.in === 'path' && p.value.kind !== 'literal')) {
+        throw new ScenarioError(
+          `The scenario "${this.name}": the step ${s.key} has no path parameter with a value from an earlier step or an input, so Folly cannot tell which run it belongs to. ` +
+            `Add a path parameter with such a value, or remove the step from the workflow.`,
+        );
+      }
+    }
   }
 
   get repeatable(): boolean {
     return this.init.repeatable;
   }
 
-  private finished(): boolean {
-    return this.pos >= this.plan.length;
+  /** Start a run. The caller keeps it, if the request moves the run on. */
+  newRun(): Run {
+    const run = new Run(this.init.buildPlan());
+    this.settle(run);
+    return run;
   }
 
-  private reset(): void {
-    this.plan = this.init.buildPlan();
-    this.pos = 0;
-    this.loopState.clear();
-    this.settle();
+  get tolerantReads(): boolean {
+    return this.init.tolerantReads === true;
+  }
+
+  get hasMatch(): boolean {
+    return this.init.match !== undefined;
+  }
+
+  /** The text for logs: the name, and the number of the run when the scenario has had more than one. */
+  label(run: Run): string {
+    return this.startedRuns > 1 ? `${this.name}#${run.id}` : this.name;
+  }
+
+  /** The step that the run expects next. */
+  currentStep(run: Run): StepItem | undefined {
+    return run.plan[run.pos] as StepItem | undefined;
+  }
+
+  /** Does this request start a run? It must be the first step of the workflow, and it must satisfy `match`. */
+  startsWith(specName: string, op: IHttpOperation): boolean {
+    return this.firstStep !== undefined && this.firstStep.specName === specName && this.firstStep.operation.iid === op.iid;
+  }
+
+  /** The problems of a request against the `match` rule of the scenario. Empty when it matches, or when there is no rule. */
+  matchProblems(request: IHttpRequest): string[] {
+    const m = this.init.match;
+    if (!m) return [];
+    const problems: string[] = [];
+    const check = (where: string, expected: unknown, actual: unknown) => {
+      const ok = typeof expected === 'object' && expected !== null ? isDeepStrictEqual(expected, actual) : actual !== undefined && actual !== UNKNOWN && String(actual) === String(expected);
+      if (!ok) problems.push(`${where}: expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual === UNKNOWN ? undefined : actual)}`);
+    };
+    for (const [pointer, expected] of Object.entries(m.body ?? {})) check(`body ${pointer}`, expected, readPointer(request.body, pointer));
+    for (const [name, expected] of Object.entries(m.query ?? {})) check(`query ${name}`, expected, request.url.query?.[name]);
+    for (const [name, expected] of Object.entries(m.header ?? {})) check(`header ${name}`, expected, header(request, name));
+    return problems;
+  }
+
+  /** Does this run expect this request? Folly uses this to find the run of a request. */
+  accepts(run: Run, specName: string, op: IHttpOperation, request: IHttpRequest): { ok: boolean; problems: string[] } {
+    const item = this.currentStep(run);
+    if (!item) return { ok: false, problems: ['the workflow has finished'] };
+    if (item.specName !== specName || item.operation.iid !== op.iid) {
+      return { ok: false, problems: [`expects ${item.operation.iid} (${item.key})`] };
+    }
+    const problems = this.checkRequest(item, request, contextFor(item.instance, undefined, requestContext(op, request)));
+    return { ok: problems.length === 0, problems };
+  }
+
+  isFinished(run: Run): boolean {
+    return run.pos >= run.plan.length;
+  }
+
+  /** The first step of the workflow, for messages. */
+  describeStart(): string {
+    return this.firstStep ? `${this.firstStep.operation.iid} (${this.firstStep.key})` : 'nothing';
   }
 
   /** Pass the exit items: compute the outputs of the step that called the finished workflow. */
-  private settle(): void {
-    for (let item = this.plan[this.pos]; item?.kind === 'exit'; item = this.plan[this.pos]) {
+  private settle(run: Run): void {
+    for (let item = run.plan[run.pos]; item?.kind === 'exit'; item = run.plan[run.pos]) {
       const caller = item.instance.caller;
       if (caller) {
         const ctx = contextForCall(item.instance);
@@ -183,11 +270,11 @@ export class Scenario {
         }
         caller.instance.stepOutputs.set(caller.step.stepId, outputs);
       }
-      this.pos++;
+      run.pos++;
     }
   }
 
-  private unexpected(detail: string, problems: string[] = []): GatewayResponse {
+  unexpected(detail: string, problems: string[] = []): GatewayResponse {
     this.init.log('warn', `scenario ${this.name}: ${detail}`, problems.length ? problems : undefined);
     return problemFromTemplate(UNPROCESSABLE_ENTITY, detail, problems.length ? { validation: problems.map((message) => ({ message })) } : undefined);
   }
@@ -220,7 +307,7 @@ export class Scenario {
     return { prism };
   }
 
-  private async fail(specName: string, request: IHttpRequest, failure: { key: string; status: number }): Promise<GatewayResponse> {
+  private async fail(specName: string, request: IHttpRequest, failure: { key: string; status: number }, label: string): Promise<GatewayResponse> {
     const checked = this.checkPrism(await this.init.host.mock(specName, request, failure.status));
     if ('early' in checked) return checked.early;
     const { prism } = checked;
@@ -228,21 +315,20 @@ export class Scenario {
       // The failure response comes straight from the spec examples. Folly sends it and logs the violation, as for any example.
       this.init.log('warn', `scenario ${this.name}: the ${failure.status} response of ${failure.key} does not match its own schema`, prism.validations.output);
     }
-    this.init.log('info', `scenario ${this.name}: ${failure.key} -> ${failure.status} (failure)`);
+    this.init.log('info', `scenario ${label}: ${failure.key} -> ${failure.status} (failure)`);
     return serialize(prism.response);
   }
 
   /** Returns undefined when the scenario leaves the request to the plain gateway (a tolerated read). */
-  async handle(specName: string, op: IHttpOperation, request: IHttpRequest): Promise<GatewayResponse | undefined> {
-    if (this.finished()) {
-      if (this.init.repeatable) this.reset();
-      else if (this.init.tolerantReads && op.method === 'get') return undefined;
-      else return this.unexpected(`The workflow of the scenario "${this.name}" has finished. Folly expects no more requests for it.`);
+  async handle(run: Run, specName: string, op: IHttpOperation, request: IHttpRequest): Promise<GatewayResponse | undefined> {
+    if (this.isFinished(run)) {
+      if (this.init.tolerantReads && op.method === 'get') return undefined;
+      return this.unexpected(`The workflow of the scenario "${this.name}" has finished. Folly expects no more requests for it.`);
     }
-    const item = this.plan[this.pos] as StepItem;
+    const item = run.plan[run.pos] as StepItem;
     if (item.specName !== specName || item.operation.iid !== op.iid) {
       if (this.init.tolerantReads && op.method === 'get') {
-        this.init.log('info', `scenario ${this.name}: ${op.iid} is not the next step (${item.key}). A read is answered from the store.`);
+        this.init.log('info', `scenario ${this.label(run)}: ${op.iid} is not the next step (${item.key}). A read is answered from the store.`);
         return undefined;
       }
       return this.unexpected(`The scenario "${this.name}" expects ${item.operation.iid} (${item.key}), and it received ${op.iid}.`);
@@ -258,14 +344,14 @@ export class Scenario {
     if (mismatches.length) return this.unexpected(`The request does not match the step ${item.key} of the scenario "${this.name}".`, mismatches);
 
     // The failing step answers with a failure response each time, and the scenario does not move on.
-    if (this.failure?.key === item.key) return this.fail(specName, request, this.failure);
+    if (this.failure?.key === item.key) return this.fail(specName, request, this.failure, this.label(run));
 
     // A polling step answers "keep waiting" until the configured count or time ends the loop.
     let waiting = false;
     if (item.step.retry) {
       const loop = this.init.loops[item.key] as LoopConfig;
-      const state = this.loopState.get(item.key) ?? { count: 0, startedAt: this.init.now() };
-      this.loopState.set(item.key, state);
+      const state = run.loopState.get(item.key) ?? { count: 0, startedAt: this.init.now() };
+      run.loopState.set(item.key, state);
       waiting = 'iterations' in loop ? state.count < loop.iterations : this.init.now() - state.startedAt < loop.durationMs;
     }
     const conditions = waiting ? (item.step.retry as NonNullable<Step['retry']>).criteria : item.step.success;
@@ -304,9 +390,9 @@ export class Scenario {
 
     commit();
     this.init.host.remember?.(specName, op, request, response, sets);
-    this.init.log('info', `scenario ${this.name}: ${item.key} -> ${status}${waiting ? ' (keep waiting)' : ''}`);
+    this.init.log('info', `scenario ${this.label(run)}: ${item.key} -> ${status}${waiting ? ' (keep waiting)' : ''}`);
     if (waiting) {
-      (this.loopState.get(item.key) as { count: number }).count++;
+      (run.loopState.get(item.key) as { count: number }).count++;
     } else {
       if (token !== undefined) this.init.issueTokensTo?.add(token);
       const out = contextFor(item.instance, { status, body }, requestContext(op, request));
@@ -316,8 +402,8 @@ export class Scenario {
         if (v !== UNKNOWN) outputs[name] = v;
       }
       item.instance.stepOutputs.set(item.step.stepId, outputs);
-      this.pos++;
-      this.settle();
+      run.pos++;
+      this.settle(run);
     }
     return serialize(response);
   }

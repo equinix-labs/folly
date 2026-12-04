@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ScenarioError } from './errors.js';
-import type { LoopConfig } from './runner.js';
+import type { LoopConfig, MatchRule } from './runner.js';
 
 export interface ScenarioConfig {
   name: string;
@@ -20,6 +20,8 @@ export interface ScenarioConfig {
   loops: Record<string, LoopConfig>;
   /** Answer a read that is not the next step from the store (default: false). */
   tolerantReads?: boolean;
+  /** Which create request starts a run of this scenario. */
+  match?: MatchRule;
 }
 
 export interface FollyConfig {
@@ -67,7 +69,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
       problems.push(`${where}: must be a mapping`);
       continue;
     }
-    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'failAt', 'failWith', 'loops', 'tolerantReads']);
+    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'failAt', 'failWith', 'loops', 'tolerantReads', 'match']);
     const str = (k: string) => (typeof s[k] === 'string' && s[k] !== '' ? (s[k] as string) : undefined);
     const name = str('name');
     const flow = str('flow');
@@ -103,6 +105,22 @@ export function parseConfig(text: string, file: string): FollyConfig {
         }
       } else problems.push(`${lw}: "iterations" must be a whole number of 0 or more, and "duration" must be a string such as 90s`);
     }
+    let match: MatchRule | undefined;
+    if (s.match !== undefined) {
+      if (!isObj(s.match)) problems.push(`${where}.match: must be a mapping with "body", "query", or "header"`);
+      else {
+        unknownKeys(`${where}.match`, s.match, ['body', 'query', 'header']);
+        match = {};
+        for (const part of ['body', 'query', 'header'] as const) {
+          const value = (s.match as Obj)[part];
+          if (value === undefined) continue;
+          if (!isObj(value) || Object.keys(value).length === 0) problems.push(`${where}.match.${part}: must be a mapping with at least one entry`);
+          else if (part === 'body' && Object.keys(value).some((k) => !k.startsWith('/'))) problems.push(`${where}.match.body: the keys are JSON pointers, for example "/name"`);
+          else (match as Record<string, unknown>)[part] = part === 'body' ? value : Object.fromEntries(Object.entries(value).map(([k, v]) => [k, String(v)]));
+        }
+        if (Object.keys(match).length === 0) problems.push(`${where}.match: needs "body", "query", or "header"`);
+      }
+    }
     if (s.tolerantReads !== undefined && typeof s.tolerantReads !== 'boolean') problems.push(`${where}: "tolerantReads" must be true or false`);
     if (s.inputs !== undefined && !isObj(s.inputs)) problems.push(`${where}.inputs: must be a mapping`);
     if (name && flow && workflow) {
@@ -114,6 +132,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
         inputs: isObj(s.inputs) ? s.inputs : {},
         outcome: outcome === 'failure' ? 'failure' : 'success',
         ...(s.tolerantReads === true ? { tolerantReads: true } : {}),
+        ...(match && Object.keys(match).length ? { match } : {}),
         ...(failAt ? { failAt } : {}),
         ...(typeof s.failWith === 'number' ? { failWith: s.failWith } : {}),
         loops,
