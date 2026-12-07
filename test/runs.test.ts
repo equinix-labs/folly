@@ -114,6 +114,15 @@ describe('several scenarios that start with the same operation', () => {
     expect(detail).toContain('body /name');
   });
 
+  it('starts a run when a regex rule matches the create request', async () => {
+    const s = await start(job('job-re', 1, '    match:\n      body: { /name: { regex: \'^(alpha|beta)-[a-z0-9]{3}$\' } }\n'));
+    const t = await s.token();
+    expect((await s.create(t, 'alpha-a1b')).status).toBe(200);
+    const res = await s.create(t, 'gamma-a1b');
+    expect(res.status).toBe(422);
+    expect(JSON.stringify(s.body(res).validation)).toContain('expected a match for');
+  });
+
   const fails = (yaml: string) => start(yaml).then(() => 'started', (e: Error) => e.message);
 
   it('refuses to start when scenarios share an operation and one has no match rule', async () => {
@@ -145,7 +154,14 @@ describe('the match key of the configuration', () => {
     expect(c.scenarios[0]?.match).toEqual({ body: { '/name': 'x', '/location/metroCode': 'SV' }, query: { page: '1' }, header: { 'x-test': 'abc' } });
   });
 
+  it('reads a regex in body, query, and header rules', () => {
+    const c = parseConfig(base('      body: { /name: { regex: \'^tfacc-\' } }\n      query: { page: { regex: \'^[0-9]+$\' } }\n      header: { x-test: { regex: abc } }\n'), '/tmp/folly.yaml');
+    expect(c.scenarios[0]?.match).toEqual({ body: { '/name': /^tfacc-/ }, query: { page: /^[0-9]+$/ }, header: { 'x-test': /abc/ } });
+  });
+
   it.each([
+    ['a regex that is not valid', '      body: { /name: { regex: \'(\' } }\n', /not a valid regular expression/],
+    ['a regex that is not a string', '      body: { /name: { regex: 1 } }\n', /"regex" must be a string/],
     ['a body key that is not a pointer', '      body: { name: x }\n', /JSON pointers/],
     ['an empty rule', '      body: {}\n', /at least one entry/],
     ['an unknown part', '      cookie: { a: b }\n', /unknown key "cookie"/],

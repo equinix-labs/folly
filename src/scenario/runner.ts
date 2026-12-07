@@ -45,10 +45,10 @@ export interface ScenarioHost {
 
 /** Which create request starts a run of a template, when several templates start with the same operation. */
 export interface MatchRule {
-  /** JSON pointer in the request body to the value that it must equal. */
+  /** JSON pointer in the request body to the value that it must equal. A RegExp must match the value, as text, in any position. */
   body?: Record<string, unknown>;
-  query?: Record<string, string>;
-  header?: Record<string, string>;
+  query?: Record<string, string | RegExp>;
+  header?: Record<string, string | RegExp>;
 }
 
 /** One execution of a workflow: its position in the plan, and its loop counters. */
@@ -228,6 +228,11 @@ export class Scenario {
     if (!m) return [];
     const problems: string[] = [];
     const check = (where: string, expected: unknown, actual: unknown) => {
+      if (expected instanceof RegExp) {
+        const text = typeof actual === 'string' || typeof actual === 'number' || typeof actual === 'boolean' ? String(actual) : undefined;
+        if (text === undefined || !expected.test(text)) problems.push(`${where}: expected a match for ${expected}, received ${JSON.stringify(actual === UNKNOWN ? undefined : actual)}`);
+        return;
+      }
       const ok = typeof expected === 'object' && expected !== null ? isDeepStrictEqual(expected, actual) : actual !== undefined && actual !== UNKNOWN && String(actual) === String(expected);
       if (!ok) problems.push(`${where}: expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual === UNKNOWN ? undefined : actual)}`);
     };

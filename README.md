@@ -179,6 +179,13 @@ Rules for scenarios:
       body: { /name: Tf_Network_PFCR }
   ```
 
+  A value can also be a regular expression, in the form `{ regex: <pattern> }`. The pattern is a JavaScript regular expression without flags. It must match the value (as text) in any position, so use `^` and `$` to match the whole value. This works in `body`, `query`, and `header`. A value that has any other form is a plain value. Use a regex for a name with a random part:
+
+  ```yaml
+  match:
+    body: { /name: { regex: '^tfacc-[A-Za-z0-9]{6}$' } }
+  ```
+
   If no scenario accepts a create request, Folly answers 422 and names the rule that each scenario did not meet. Folly refuses to start when two scenarios share an operation and one of them has no `match`. An operation that no scenario uses gets the plain Prism response from the spec examples.
 - **Steps that tie to a run.** Every step after the first needs a path parameter with a value from an earlier step or an input (for example `$steps.createRouter.outputs.routerId`). Without it Folly cannot tell which run the request belongs to, and it refuses to start. A workflow with one step and no loop (a token request, or a data source) needs none: it has no runs to tell apart.
 - **Loops.** `loops` has one entry for every polling step, named `<workflowId>.<stepId>`. Folly refuses to start if an entry is missing or names a step that does not poll. There is no default, so a loop cannot run for ever by accident. An entry has one of two forms:

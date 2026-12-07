@@ -116,7 +116,13 @@ export function parseConfig(text: string, file: string): FollyConfig {
           if (value === undefined) continue;
           if (!isObj(value) || Object.keys(value).length === 0) problems.push(`${where}.match.${part}: must be a mapping with at least one entry`);
           else if (part === 'body' && Object.keys(value).some((k) => !k.startsWith('/'))) problems.push(`${where}.match.body: the keys are JSON pointers, for example "/name"`);
-          else (match as Record<string, unknown>)[part] = part === 'body' ? value : Object.fromEntries(Object.entries(value).map(([k, v]) => [k, String(v)]));
+          else {
+            const entries = Object.entries(value).map(([k, v]) => {
+              const re = readRegex(`${where}.match.${part}.${k}`, v, problems);
+              return [k, re ?? (part === 'body' ? v : String(v))] as const;
+            });
+            (match as Record<string, unknown>)[part] = Object.fromEntries(entries);
+          }
         }
         if (Object.keys(match).length === 0) problems.push(`${where}.match: needs "body", "query", or "header"`);
       }
@@ -158,4 +164,20 @@ export async function loadConfig(path: string): Promise<FollyConfig> {
     throw new ScenarioError(`Cannot read the configuration file ${file}`);
   }
   return parseConfig(text, file);
+}
+
+/** A match value of the form `{ regex: <pattern> }` is a regular expression. Any other value is a plain value. */
+function readRegex(where: string, value: unknown, problems: string[]): RegExp | undefined {
+  if (!isObj(value) || Object.keys(value).length !== 1 || !('regex' in value)) return undefined;
+  const pattern = value.regex;
+  if (typeof pattern !== 'string') {
+    problems.push(`${where}: "regex" must be a string`);
+    return undefined;
+  }
+  try {
+    return new RegExp(pattern);
+  } catch (e) {
+    problems.push(`${where}: "${pattern}" is not a valid regular expression (${(e as Error).message})`);
+    return undefined;
+  }
 }
