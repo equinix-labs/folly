@@ -144,6 +144,7 @@ export class Gateway {
           mock: (specName, request, code) =>
             gateway.prism.request(operationsByName.get(specName) ?? [], request, { ...defaultPrismConfig, mock: { dynamic: false, code } }),
           remember: (specName, op, request, response, sets) => gateway.store?.remember(specName, op, request, response, sets),
+          lifecycle: (specName, op) => gateway.store?.usesBehavior(specName, op) ?? false,
           shape: (specName, op, request, response, violations) => gateway.store?.shape(specName, op, request, response, { scenario: true, violations }),
         },
         log,

@@ -25,6 +25,7 @@ export class ScenarioEngine {
   private constructor(
     readonly scenarios: Scenario[],
     private readonly byOperation: Map<string, Scenario[]>,
+    private readonly host: EngineHost,
   ) {}
 
   static async create(config: FollyConfig, host: EngineHost, log: LogFn, now: () => number = Date.now): Promise<ScenarioEngine> {
@@ -105,7 +106,7 @@ export class ScenarioEngine {
       }
     }
     if (problems.length) throw new ScenarioError(`${config.file}: the scenarios cannot start`, problems);
-    return new ScenarioEngine(scenarios, byOperation);
+    return new ScenarioEngine(scenarios, byOperation, host);
   }
 
   /**
@@ -133,9 +134,13 @@ export class ScenarioEngine {
     }
 
     const starters = templates.filter((t) => t.startsWith(specName, op));
+    const chosen = starters.find((t) => t.matchProblems(request).length === 0);
+    if (chosen) return answer(chosen, chosen.newRun());
+
+    // A resource with a lifecycle (a `resources` entry) is not the business of a scenario: the store answers.
+    if (this.host.lifecycle?.(specName, op)) return { scenario: templates[0]?.name as string, response: undefined };
+
     if (starters.length > 0) {
-      const chosen = starters.find((t) => t.matchProblems(request).length === 0);
-      if (chosen) return answer(chosen, chosen.newRun());
       const problems = starters.map((t) => `${t.name}: ${t.matchProblems(request).join('; ')}`);
       return { scenario: starters[0]?.name as string, response: (starters[0] as Scenario).unexpected('No scenario starts with this request. Its values do not match the "match" rule of any scenario.', problems) };
     }

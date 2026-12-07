@@ -41,6 +41,8 @@ export interface ScenarioHost {
   shape?(specName: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, violations: (body: unknown) => number): ShapeResult | undefined;
   /** Keep the values that the scenario set in a response on the stored resource. */
   remember?(specName: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, sets: Array<{ pointer: string; value: unknown }>): void;
+  /** The operation is an operation on resources that have a lifecycle. A request that no scenario accepts goes to the store. */
+  lifecycle?(specName: string, op: IHttpOperation): boolean;
 }
 
 /** Which create request starts a run of a template, when several templates start with the same operation. */
@@ -87,6 +89,24 @@ export interface ScenarioInit {
 function header(request: IHttpRequest, name: string): string | undefined {
   const key = Object.keys(request.headers ?? {}).find((k) => k.toLowerCase() === name.toLowerCase());
   return key === undefined ? undefined : (request.headers as Record<string, string>)[key];
+}
+
+/** The problems of a request against a `match` rule. Empty when the request satisfies the rule. */
+export function matchProblems(m: MatchRule, request: IHttpRequest): string[] {
+  const problems: string[] = [];
+  const check = (where: string, expected: unknown, actual: unknown) => {
+    if (expected instanceof RegExp) {
+      const text = typeof actual === 'string' || typeof actual === 'number' || typeof actual === 'boolean' ? String(actual) : undefined;
+      if (text === undefined || !expected.test(text)) problems.push(`${where}: expected a match for ${expected}, received ${JSON.stringify(actual === UNKNOWN ? undefined : actual)}`);
+      return;
+    }
+    const ok = typeof expected === 'object' && expected !== null ? isDeepStrictEqual(expected, actual) : actual !== undefined && actual !== UNKNOWN && String(actual) === String(expected);
+    if (!ok) problems.push(`${where}: expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual === UNKNOWN ? undefined : actual)}`);
+  };
+  for (const [pointer, expected] of Object.entries(m.body ?? {})) check(`body ${pointer}`, expected, readPointer(request.body, pointer));
+  for (const [name, expected] of Object.entries(m.query ?? {})) check(`query ${name}`, expected, request.url.query?.[name]);
+  for (const [name, expected] of Object.entries(m.header ?? {})) check(`header ${name}`, expected, header(request, name));
+  return problems;
 }
 
 function requestContext(op: IHttpOperation, request: IHttpRequest): NonNullable<EvalContext['request']> {
@@ -224,22 +244,7 @@ export class Scenario {
 
   /** The problems of a request against the `match` rule of the scenario. Empty when it matches, or when there is no rule. */
   matchProblems(request: IHttpRequest): string[] {
-    const m = this.init.match;
-    if (!m) return [];
-    const problems: string[] = [];
-    const check = (where: string, expected: unknown, actual: unknown) => {
-      if (expected instanceof RegExp) {
-        const text = typeof actual === 'string' || typeof actual === 'number' || typeof actual === 'boolean' ? String(actual) : undefined;
-        if (text === undefined || !expected.test(text)) problems.push(`${where}: expected a match for ${expected}, received ${JSON.stringify(actual === UNKNOWN ? undefined : actual)}`);
-        return;
-      }
-      const ok = typeof expected === 'object' && expected !== null ? isDeepStrictEqual(expected, actual) : actual !== undefined && actual !== UNKNOWN && String(actual) === String(expected);
-      if (!ok) problems.push(`${where}: expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual === UNKNOWN ? undefined : actual)}`);
-    };
-    for (const [pointer, expected] of Object.entries(m.body ?? {})) check(`body ${pointer}`, expected, readPointer(request.body, pointer));
-    for (const [name, expected] of Object.entries(m.query ?? {})) check(`query ${name}`, expected, request.url.query?.[name]);
-    for (const [name, expected] of Object.entries(m.header ?? {})) check(`header ${name}`, expected, header(request, name));
-    return problems;
+    return this.init.match ? matchProblems(this.init.match, request) : [];
   }
 
   /** Does this run expect this request? Folly uses this to find the run of a request. */

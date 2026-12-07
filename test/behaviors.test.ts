@@ -125,3 +125,52 @@ describe('the resources key of the configuration', () => {
     await expect(start('resources:\n  - name: a\n    collection: POST /nothing\n')).rejects.toThrow(/Folly keeps no resources for it/);
   });
 });
+
+describe('a resource with a lifecycle next to a scenario on the same operation', () => {
+  const jobSpecs = [
+    { name: 'jobs', path: 'test/fixtures/jobs.yaml', url: 'https://example.test/jobs/openapi.yaml' },
+    { name: 'auth', path: 'test/fixtures/auth.yaml', url: 'https://example.test/auth/openapi.yaml' },
+  ];
+  const config = `
+scenarios:
+  - name: auth
+    flow: ../jobs.arazzo.yaml
+    workflow: authenticate
+  - name: job-alpha
+    flow: ../jobs.arazzo.yaml
+    workflow: runJob
+    auth: auth
+    match:
+      body: { /name: alpha }
+    loops:
+      runJob.pollJob: { iterations: 1 }
+resources:
+  - name: job
+    collection: POST /jobs
+    lifecycle:
+      PENDING: { after: { reads: 2 }, to: DONE }
+    onCreate: { state: PENDING }
+`;
+
+  it('sends a create that no scenario accepts, and the reads of that resource, to the store', async () => {
+    const gateway = await Gateway.create(jobSpecs, () => {}, { config: parseConfig(config, `${process.cwd()}/test/fixtures/config/mixed.yaml`) });
+    const send = (r: GatewayRequest) => gateway.handle(r);
+    const body = (r: GatewayResponse) => JSON.parse(r.body as string);
+    const token = body(await send({ method: 'POST', path: '/token', headers: json, body: { client_id: 'a', client_secret: 'b' } })).access_token as string;
+    const headers = { ...json, authorization: `Bearer ${token}` };
+
+    // "alpha" starts a run of the scenario.
+    const alpha = body(await send({ method: 'POST', path: '/jobs', headers, body: { name: 'alpha' } })).id as string;
+    expect(body(await send({ method: 'GET', path: `/jobs/${alpha}`, headers })).state).toBe('PENDING'); // keep waiting (scenario)
+
+    // "beta" matches no scenario: before, this was a 422.
+    const created = await send({ method: 'POST', path: '/jobs', headers, body: { name: 'beta' } });
+    expect(created.status).toBe(200);
+    const beta = body(created).id as string;
+    const states = [];
+    for (let i = 0; i < 4; i++) states.push(body(await send({ method: 'GET', path: `/jobs/${beta}`, headers })).state);
+    expect(states).toEqual(['PENDING', 'PENDING', 'DONE', 'DONE']); // the lifecycle: 2 reads, then DONE
+    // The scenario still owns its own run.
+    expect(body(await send({ method: 'GET', path: `/jobs/${alpha}`, headers })).state).toBe('DONE');
+  });
+});

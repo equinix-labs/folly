@@ -325,6 +325,12 @@ export class ResourceStore {
     }
   }
 
+  /** The operation creates, reads, changes, or deletes resources that have a lifecycle. */
+  usesBehavior(spec: string, op: IHttpOperation): boolean {
+    const found = this.roleOf(spec, op);
+    return found !== undefined && this.behaviors.has(found.kind);
+  }
+
   /** The create request names a parent (the collection is under the item path of another kind), and the parent does not exist or is gone. */
   private parentMissing(kind: ResourceKind, request: IHttpRequest): boolean {
     const parentItem = kind.collectionPath.slice(0, kind.collectionPath.lastIndexOf('/'));
