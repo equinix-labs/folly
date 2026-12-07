@@ -20,16 +20,23 @@ async function start(config: string) {
 }
 
 describe('tokens', () => {
-  it('issues a new token for a token request that no scenario answers', async () => {
-    const s = await start('requireToken: false\n');
+  const tokens = 'tokens:\n  - operation: POST /token\n';
+
+  it('issues a new token for each request to an operation that "tokens" names', async () => {
+    const s = await start(tokens);
     const a = await s.token();
     const b = await s.token();
     expect(a).toMatch(/^folly-token-/);
     expect(b).not.toBe(a);
   });
 
+  it('does not treat an operation as a token request when "tokens" does not name it', async () => {
+    const s = await start('requireToken: false\n');
+    expect(await s.token()).toBe('string'); // the example of the spec
+  });
+
   it('refuses a request without a token that Folly issued, when requireToken is true', async () => {
-    const s = await start('requireToken: true\n');
+    const s = await start(`${tokens}requireToken: true\n`);
     const create = (authorization?: string) =>
       s.send({ method: 'POST', path: '/jobs', headers: { ...json, ...(authorization ? { authorization } : {}) }, body: { name: 'x' } });
     expect((await create()).status).toBe(401);
@@ -38,8 +45,16 @@ describe('tokens', () => {
   });
 
   it('does not ask for a token on the token request itself', async () => {
-    const s = await start('requireToken: true\n');
+    const s = await start(`${tokens}requireToken: true\n`);
     expect(await s.token()).toMatch(/^folly-token-/);
+  });
+
+  it.each([
+    ['requireToken without an operation that issues tokens', 'requireToken: true\n', /names no operation that issues tokens/],
+    ['an operation that no spec has', 'tokens:\n  - operation: POST /nothing\n', /no loaded spec has it/],
+    ['an operation with no access_token in its success response', 'tokens:\n  - operation: POST /jobs\n', /has no "access_token"/],
+  ])('refuses to start for %s', async (_label, config, message) => {
+    await expect(start(config)).rejects.toThrow(message);
   });
 });
 
@@ -184,6 +199,7 @@ resources:
 
 describe('the configuration keys', () => {
   it.each([
+    ['a token operation that is not a POST', 'tokens:\n  - operation: GET /token\n', /a token operation is a POST/],
     ['a fixed response without a body', 'fixed:\n  - operation: GET /a\n', /needs a "body"/],
     ['a fault status below 400', 'faults:\n  - operation: GET /a\n    status: 200\n', /status code from 400 to 599/],
     ['a compute rule without a lookup or generate', 'resources:\n  - name: a\n    collection: POST /a\n    compute:\n      - each: /x\n', /needs "from" with "copy", "lookup" with "table", or "generate"/],

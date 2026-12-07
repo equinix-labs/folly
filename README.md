@@ -144,7 +144,13 @@ resources:
 
 None of these needs a workflow.
 
-- **Tokens.** A `POST` operation whose success response has an `access_token` is a token request. When no scenario answers it, Folly sends the example of the spec with a new, unique token. With `requireToken: true`, every other request needs a token that Folly issued, or it gets the 401 of the spec. A token that a scenario issued does not count.
+- **Tokens.** `tokens` names the operations that issue tokens. Folly answers a request to one of them with the example of the spec and a new, unique token in its `access_token`. The success response of the operation must have an `access_token`, or Folly refuses to start. Folly does not find token operations by itself: an operation that `tokens` does not name gets the plain example. With `requireToken: true`, every other request needs a token that Folly issued, or it gets the 401 of the spec. A token that a scenario issued does not count, and `requireToken` needs at least one operation in `tokens`. Folly has no support yet for a token exchange (STS).
+
+  ```yaml
+  tokens:
+    - operation: POST /oauth2/v1/token
+  requireToken: true
+  ```
 - **Fixed responses.** `fixed` makes an operation answer every request with the same response. Use it for a response that is not a resource, such as a list of accounts. Folly does not check the body against the spec.
 
   ```yaml

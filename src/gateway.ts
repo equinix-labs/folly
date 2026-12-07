@@ -81,9 +81,8 @@ function problem(status: number, title: string, detail: string): GatewayResponse
 /** The key of an operation in a table: the method, and the path with every parameter as `{}`. */
 const opKey = (method: string, path: string) => `${method.toUpperCase()} ${normalize(path)}`;
 
-/** A POST operation whose success response has an `access_token`: a token request. */
-function isTokenOperation(op: IHttpOperation): boolean {
-  if (op.method !== 'post') return false;
+/** The success response of the operation has an `access_token`, so Folly can put a token in it. */
+function hasAccessToken(op: IHttpOperation): boolean {
   return op.responses.some(
     (r) => /^2/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json') && typeof schemaProperties(c.schema as JsonSchema | undefined).access_token === 'object'),
   );
@@ -193,9 +192,14 @@ export class Gateway {
 
   /** Token requests, fixed responses, and faults. */
   private useRules(config: FollyConfig | undefined, operationsByName: Map<string, IHttpOperation[]>): void {
-    for (const op of [...operationsByName.values()].flat()) if (isTokenOperation(op)) this.tokenOperations.add(op);
     if (!config) return;
+    for (const ref of config.tokens) {
+      const op = this.operationOf('tokens', ref, operationsByName);
+      if (!hasAccessToken(op)) throw new Error(`tokens: ${refText(ref)} has no "access_token" in its success response, so Folly cannot put a token in it`);
+      this.tokenOperations.add(op);
+    }
     this.requireToken = config.requireToken === true;
+    if (this.requireToken && this.tokenOperations.size === 0) throw new Error('"requireToken" is true, and "tokens" names no operation that issues tokens');
     for (const f of config.fixed) {
       const op = this.operationOf(`fixed "${f.name}"`, f.operation, operationsByName);
       this.fixed.set(opKey(op.method, op.path), f);

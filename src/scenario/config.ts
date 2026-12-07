@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ScenarioError } from './errors.js';
 import { parseOperationRef, refText } from '../mock-rules.js';
-import type { Fault, FixedResponse } from '../mock-rules.js';
+import type { Fault, FixedResponse, OperationRef } from '../mock-rules.js';
 import type { ComputeRule, ResourceBehavior, StateRule } from '../state/behavior.js';
 import type { LoopConfig, MatchRule } from './runner.js';
 
@@ -40,6 +40,8 @@ export interface FollyConfig {
   fixed: FixedResponse[];
   /** Requests that fail. */
   faults: Fault[];
+  /** The operations that issue tokens, for example `POST /oauth2/v1/token`. */
+  tokens: OperationRef[];
   /** Every request except a token request needs a bearer token that Folly issued (default: false). */
   requireToken?: boolean;
 }
@@ -68,7 +70,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
   const unknownKeys = (where: string, o: Obj, allowed: string[]) => {
     for (const k of Object.keys(o)) if (!allowed.includes(k)) problems.push(`${where}: unknown key "${k}"`);
   };
-  unknownKeys('config', raw, ['specs', 'stateful', 'scenarios', 'resources', 'fixed', 'faults', 'requireToken']);
+  unknownKeys('config', raw, ['specs', 'stateful', 'scenarios', 'resources', 'fixed', 'faults', 'tokens', 'requireToken']);
   if (raw.stateful !== undefined && typeof raw.stateful !== 'boolean') problems.push('config: "stateful" must be true or false');
 
   const base = dirname(file);
@@ -139,6 +141,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
   const resources = parseResources(raw.resources, problems);
   const fixed = parseFixed(raw.fixed, problems);
   const faults = parseFaults(raw.faults, problems);
+  const tokens = parseTokens(raw.tokens, problems);
   if (raw.requireToken !== undefined && typeof raw.requireToken !== 'boolean') problems.push('config: "requireToken" must be true or false');
   if (problems.length) throw new ScenarioError(`${file} is not a valid Folly configuration`, problems);
   return {
@@ -149,6 +152,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
     resources,
     fixed,
     faults,
+    tokens,
     ...(typeof raw.requireToken === 'boolean' ? { requireToken: raw.requireToken } : {}),
   };
 }
@@ -384,6 +388,29 @@ function parseFaults(raw: unknown, problems: string[]): Fault[] {
         ...(typeof f.times === 'number' ? { times: f.times } : {}),
       });
     }
+  }
+  return out;
+}
+
+/** The `tokens` key: the operations that issue tokens. */
+function parseTokens(raw: unknown, problems: string[]): OperationRef[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    problems.push('tokens: must be a list');
+    return [];
+  }
+  const out: OperationRef[] = [];
+  for (const [i, t] of raw.entries()) {
+    const where = `tokens[${i}]`;
+    if (!isObj(t)) {
+      problems.push(`${where}: must be a mapping with an "operation"`);
+      continue;
+    }
+    for (const k of Object.keys(t)) if (k !== 'operation') problems.push(`${where}: unknown key "${k}"`);
+    const operation = parseOperationRef(t.operation);
+    if (!operation) problems.push(`${where}: "operation" must look like "POST /oauth2/v1/token"`);
+    else if (operation.method !== 'post') problems.push(`${where}: a token operation is a POST`);
+    else out.push(operation);
   }
   return out;
 }
