@@ -1,0 +1,47 @@
+name: CI
+
+# Runs the tests of Folly.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run that is still going for the same pull request.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out Folly
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The sync command runs from the build output.
+      - name: Build
+        run: npm run build
+
+      # Three test files need the API descriptions of the Equinix API catalog, and they skip when the directory is empty.
+      # This step downloads the descriptions from docs.equinix.com, so the tests run in full.
+      - name: Download the API descriptions
+        run: node dist/cli.js sync --out specs
+
+      - name: Test
+        run: npm test
