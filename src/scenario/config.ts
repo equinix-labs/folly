@@ -288,12 +288,21 @@ function parseCompute(where: string, raw: unknown, problems: string[]): ComputeR
       problems.push(`${w}: must be a mapping`);
       continue;
     }
-    for (const k of Object.keys(c)) if (!['each', 'lookup', 'table', 'generate'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
+    for (const k of Object.keys(c)) if (!['each', 'from', 'copy', 'lookup', 'table', 'generate'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
     if (typeof c.each !== 'string' || !c.each.startsWith('/')) {
       problems.push(`${w}: "each" must be a JSON pointer to a list, for example "/metros"`);
       continue;
     }
     const rule: ComputeRule = { each: c.each };
+    const hasFrom = c.from !== undefined || c.copy !== undefined;
+    if (hasFrom) {
+      const pointers = isObj(c.copy) && Object.keys(c.copy).length > 0 && Object.values(c.copy).every((v) => typeof v === 'string' && (v === '' || v.startsWith('/')));
+      if (typeof c.from !== 'string' || !c.from.startsWith('/') || !pointers) problems.push(`${w}: "from" is a JSON pointer to a list, and "copy" maps property names to JSON pointers in each item of that list`);
+      else {
+        rule.from = c.from;
+        rule.copy = c.copy as Record<string, string>;
+      }
+    }
     const hasLookup = c.lookup !== undefined || c.table !== undefined;
     if (hasLookup) {
       if (typeof c.lookup !== 'string' || !isObj(c.table) || !Object.values(c.table).every(isObj)) problems.push(`${w}: "lookup" is a property name, and "table" is a mapping of keys to mappings of values`);
@@ -306,7 +315,7 @@ function parseCompute(where: string, raw: unknown, problems: string[]): ComputeR
       if (typeof c.generate !== 'string') problems.push(`${w}: "generate" must be a property name`);
       else rule.generate = c.generate;
     }
-    if (!hasLookup && c.generate === undefined) problems.push(`${w}: needs "lookup" with "table", or "generate"`);
+    if (!hasLookup && !hasFrom && c.generate === undefined) problems.push(`${w}: needs "from" with "copy", "lookup" with "table", or "generate"`);
     out.push(rule);
   }
   return out;

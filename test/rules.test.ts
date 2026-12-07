@@ -156,11 +156,37 @@ resources:
   });
 });
 
+describe('computed lists built from another list', () => {
+  const config = `
+resources:
+  - name: profile
+    collection: POST /profiles
+    compute:
+      - each: /metros
+        from: /configs
+        copy: { code: /location/metroCode }
+        lookup: code
+        table:
+          SV: { name: Silicon Valley }
+`;
+
+  it('builds the list from the items of another list, with each value once', async () => {
+    const s = await start(config);
+    const created = await s.send({
+      method: 'POST',
+      path: '/profiles',
+      headers: json,
+      body: { name: 'p', configs: [{ type: 'A', location: { metroCode: 'SV' } }, { type: 'B', location: { metroCode: 'SV' } }] },
+    });
+    expect(s.body(created).metros).toEqual([{ code: 'SV', name: 'Silicon Valley' }]);
+  });
+});
+
 describe('the configuration keys', () => {
   it.each([
     ['a fixed response without a body', 'fixed:\n  - operation: GET /a\n', /needs a "body"/],
     ['a fault status below 400', 'faults:\n  - operation: GET /a\n    status: 200\n', /status code from 400 to 599/],
-    ['a compute rule without a lookup or generate', 'resources:\n  - name: a\n    collection: POST /a\n    compute:\n      - each: /x\n', /needs "lookup" with "table", or "generate"/],
+    ['a compute rule without a lookup or generate', 'resources:\n  - name: a\n    collection: POST /a\n    compute:\n      - each: /x\n', /needs "from" with "copy", "lookup" with "table", or "generate"/],
     ['requireToken that is not true or false', 'requireToken: yes please\n', /"requireToken" must be true or false/],
   ])('rejects %s', (_label, config, message) => {
     expect(() => parseConfig(config, FILE)).toThrow(message);

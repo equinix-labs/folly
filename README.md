@@ -127,9 +127,13 @@ resources:
 - A `resources` entry and a scenario can share an operation. A scenario that accepts a request (by its `match` rule, or by the run that owns the id) answers it. A request that no scenario accepts goes to the store.
 - `compute` adds the values that the API computes from the request, to a new resource and again after a PUT or a PATCH. `each` is a JSON pointer to a list in the resource. For each item, `lookup: <property>` with a `table` copies the values of the table entry that the property selects, and `generate: <property>` sets a new UUID when the item has no value there:
 
+  `from` with `copy` builds the list first, for a value that the API derives from other values in the request. `from` is a JSON pointer to another list, and `copy` maps a property name to a JSON pointer in each item of that list. Equal items count once:
+
   ```yaml
   compute:
-    - each: /metros
+    - each: /metros                          # the list to build
+      from: /ports                           # one item for each port
+      copy: { code: /location/metroCode }    # with the metro code of the port
       lookup: code
       table: { SV: { name: Silicon Valley, displayName: Silicon Valley } }
     - each: /accessPointTypeConfigs

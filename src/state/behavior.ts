@@ -1,4 +1,4 @@
-import { UNKNOWN, readPointer } from '../scenario/expressions.js';
+import { UNKNOWN, readPointer, writePointer } from '../scenario/expressions.js';
 
 /** The word for the end of a lifecycle: the resource is gone, and a read gets a 404. */
 export const GONE = 'gone';
@@ -50,12 +50,17 @@ export function advance(
 }
 
 /**
- * A value that the API computes. `each` is a JSON pointer to a list in the resource. For every item of the list:
+ * A value that the API computes. `each` is a JSON pointer to a list in the resource.
+ * With `from` and `copy`, Folly first builds the list: `from` is a JSON pointer to another list in the resource, and `copy` maps
+ * a property name to a JSON pointer inside each item of that list. Each item of `from` gives one new item, and equal items count once.
+ * For every item of the list `each`:
  * - `lookup` and `table`: the property `lookup` of the item is a key of `table`, and the values of that entry go into the item.
  * - `generate`: the property of this name gets a new UUID when the item has no value for it.
  */
 export interface ComputeRule {
   each: string;
+  from?: string;
+  copy?: Record<string, string>;
   lookup?: string;
   table?: Record<string, Record<string, unknown>>;
   generate?: string;
@@ -64,6 +69,26 @@ export interface ComputeRule {
 /** Add the computed values to the resource body. */
 export function applyCompute(rules: ComputeRule[], body: Record<string, unknown>, newId: () => string): void {
   for (const rule of rules) {
+    if (rule.from && rule.copy) {
+      const source = readPointer(body, rule.from);
+      if (Array.isArray(source)) {
+        const built: Record<string, unknown>[] = [];
+        const seen = new Set<string>();
+        for (const sourceItem of source) {
+          const item: Record<string, unknown> = {};
+          for (const [property, pointer] of Object.entries(rule.copy)) {
+            const value = readPointer(sourceItem, pointer);
+            if (value !== UNKNOWN) item[property] = value;
+          }
+          const key = JSON.stringify(item);
+          if (Object.keys(item).length > 0 && !seen.has(key)) {
+            seen.add(key);
+            built.push(item);
+          }
+        }
+        writePointer(body, rule.each, built);
+      }
+    }
     const items = readPointer(body, rule.each);
     if (items === UNKNOWN || !Array.isArray(items)) continue;
     for (const item of items) {
