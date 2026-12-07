@@ -251,4 +251,8 @@ Folly uses Prism for validation. Prism behaves as follows:
 - `npm run test:terraform-provider` runs the code of the Equinix Terraform provider against the Cloud Router flows. It calls the create, update, and delete functions of `equinix_fabric_cloud_router`. It runs Folly once for each case (`folly.yaml` is the success case, and `folly.<case>.yaml` is a failure case). The success case takes about four minutes, because the provider waits 30 seconds before each poll.
 - `npm run test:terraform-acceptance` runs the upstream acceptance test of the provider that `client-tests/terraform-provider/acceptance-tests.txt` lists. It runs it the way the provider's CI does: `TF_ACC=1 go test`, with `EQUINIX_API_ENDPOINT` pointing at Folly. Folly runs the scenarios of each case in `acceptance-cases.json`: the success case (the token scenario and the `terraformAcceptanceCycle` flow with polling loops), and two failure cases. A failure case passes when the test fails with the error that the scenario sends. The runner prints the scenario trace of each case. The test framework downloads the Terraform CLI on its first run.
 
+## License
+
+Folly uses the [MIT License](LICENSE).
+
 [^1]: https://en.wikipedia.org/wiki/Folly
