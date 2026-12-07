@@ -108,7 +108,7 @@ describe('the resources key of the configuration', () => {
 
   it('reads a lifecycle', () => {
     const c = parse('  - name: a\n    collection: POST /tenants\n    onCreate: { state: X }\n    lifecycle:\n      X: { after: { reads: 2 }, to: Y }\n');
-    expect(c.resources).toEqual([{ name: 'a', collection: '/tenants', stateProperty: 'state', onCreate: { state: 'X' }, lifecycle: { X: { after: { reads: 2 }, to: 'Y' } } }]);
+    expect(c.resources).toEqual([{ name: 'a', collection: '/tenants', stateProperty: 'state', onCreate: { state: 'X' }, compute: [], lifecycle: { X: { after: { reads: 2 }, to: 'Y' } } }]);
   });
 
   it.each([

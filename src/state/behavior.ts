@@ -1,3 +1,5 @@
+import { UNKNOWN, readPointer } from '../scenario/expressions.js';
+
 /** The word for the end of a lifecycle: the resource is gone, and a read gets a 404. */
 export const GONE = 'gone';
 
@@ -24,6 +26,8 @@ export interface ResourceBehavior {
   /** Values that a new resource gets, in the create response and in the stored resource. */
   onCreate: Record<string, unknown>;
   lifecycle: Record<string, StateRule>;
+  /** Values that the API computes from the request. Folly adds them to a new resource, and to a resource after a PUT or a PATCH. */
+  compute: ComputeRule[];
   /** What a read of a resource that is gone gets: the 404 of the spec, with this error code in the first error. */
   gone?: { errorCode?: string };
 }
@@ -43,4 +47,33 @@ export function advance(
     reads = 0;
   }
   return { state, reads, gone };
+}
+
+/**
+ * A value that the API computes. `each` is a JSON pointer to a list in the resource. For every item of the list:
+ * - `lookup` and `table`: the property `lookup` of the item is a key of `table`, and the values of that entry go into the item.
+ * - `generate`: the property of this name gets a new UUID when the item has no value for it.
+ */
+export interface ComputeRule {
+  each: string;
+  lookup?: string;
+  table?: Record<string, Record<string, unknown>>;
+  generate?: string;
+}
+
+/** Add the computed values to the resource body. */
+export function applyCompute(rules: ComputeRule[], body: Record<string, unknown>, newId: () => string): void {
+  for (const rule of rules) {
+    const items = readPointer(body, rule.each);
+    if (items === UNKNOWN || !Array.isArray(items)) continue;
+    for (const item of items) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+      const target = item as Record<string, unknown>;
+      if (rule.lookup && rule.table) {
+        const entry = rule.table[String(target[rule.lookup])];
+        if (entry) Object.assign(target, structuredClone(entry));
+      }
+      if (rule.generate && (target[rule.generate] === undefined || target[rule.generate] === null)) target[rule.generate] = newId();
+    }
+  }
 }

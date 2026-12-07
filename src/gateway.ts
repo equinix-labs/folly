@@ -1,12 +1,16 @@
-import { NOT_FOUND, NO_PATH_MATCHED_ERROR, ProblemJsonError, UNPROCESSABLE_ENTITY } from '@stoplight/prism-http';
+import { NOT_FOUND, NO_PATH_MATCHED_ERROR, ProblemJsonError, UNAUTHORIZED, UNPROCESSABLE_ENTITY } from '@stoplight/prism-http';
 import { absoluteLocation, lowerCaseKeys, problemFromTemplate, serialize } from './http-response.js';
 import type { GatewayResponse } from './http-response.js';
 import type { LogFn } from './log.js';
+import { defaultFailureStatus, documentedStatuses, refText } from './mock-rules.js';
+import type { Fault, FixedResponse, OperationRef } from './mock-rules.js';
 import { createPrism, defaultPrismConfig, loadOperations, validateResponse } from './prism.js';
 import type { IHttpOperation, IHttpRequest } from './prism.js';
 import type { FollyConfig } from './scenario/config.js';
 import { ScenarioEngine } from './scenario/engine.js';
-import { ResourceStore, discoverKinds } from './state/store.js';
+import { TokenStore, matchProblems } from './scenario/runner.js';
+import { ResourceStore, discoverKinds, schemaProperties } from './state/store.js';
+import type { JsonSchema } from './state/store.js';
 
 export type { GatewayResponse, LogFn };
 
@@ -74,8 +78,33 @@ function problem(status: number, title: string, detail: string): GatewayResponse
   };
 }
 
+/** The key of an operation in a table: the method, and the path with every parameter as `{}`. */
+const opKey = (method: string, path: string) => `${method.toUpperCase()} ${normalize(path)}`;
+
+/** A POST operation whose success response has an `access_token`: a token request. */
+function isTokenOperation(op: IHttpOperation): boolean {
+  if (op.method !== 'post') return false;
+  return op.responses.some(
+    (r) => /^2/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json') && typeof schemaProperties(c.schema as JsonSchema | undefined).access_token === 'object'),
+  );
+}
+
+interface ActiveFault {
+  fault: Fault;
+  status: number;
+  /** The requests that satisfied `when` so far. */
+  seen: number;
+}
+
 export class Gateway {
   private readonly prism = createPrism();
+
+  /** Tokens that Folly issued for a token request that no scenario answered. */
+  private readonly tokens = new TokenStore();
+  private readonly tokenOperations = new Set<IHttpOperation>();
+  private requireToken = false;
+  private readonly fixed = new Map<string, FixedResponse>();
+  private readonly faults = new Map<string, ActiveFault[]>();
 
   private engine?: ScenarioEngine;
   private store?: ResourceStore;
@@ -131,6 +160,7 @@ export class Gateway {
         (message) => log('info', message),
       );
     }
+    gateway.useRules(options.config, operationsByName);
     if (options.config?.resources.length) {
       if (!gateway.store) throw new Error('The configuration has "resources", and "stateful: false" turns the resource store off');
       gateway.store.useBehaviors(options.config.resources);
@@ -152,6 +182,63 @@ export class Gateway {
       );
     }
     return gateway;
+  }
+
+  /** Find the operation of a `METHOD /path` in the specs. Throws when no spec has it. */
+  private operationOf(where: string, ref: OperationRef, operationsByName: Map<string, IHttpOperation[]>): IHttpOperation {
+    const found = [...operationsByName.values()].flat().find((o) => opKey(o.method, o.path) === opKey(ref.method, ref.path));
+    if (!found) throw new Error(`${where} names the operation ${refText(ref)}, and no loaded spec has it`);
+    return found;
+  }
+
+  /** Token requests, fixed responses, and faults. */
+  private useRules(config: FollyConfig | undefined, operationsByName: Map<string, IHttpOperation[]>): void {
+    for (const op of [...operationsByName.values()].flat()) if (isTokenOperation(op)) this.tokenOperations.add(op);
+    if (!config) return;
+    this.requireToken = config.requireToken === true;
+    for (const f of config.fixed) {
+      const op = this.operationOf(`fixed "${f.name}"`, f.operation, operationsByName);
+      this.fixed.set(opKey(op.method, op.path), f);
+    }
+    for (const fault of config.faults) {
+      const op = this.operationOf(`faults "${fault.name}"`, fault.operation, operationsByName);
+      const documented = documentedStatuses(op);
+      const status = fault.status ?? defaultFailureStatus(op);
+      if (status === undefined) throw new Error(`faults "${fault.name}": ${refText(fault.operation)} documents no failure status (a 4xx other than 401 and 403, or a 5xx). Set "status".`);
+      if (!documented.includes(status)) throw new Error(`faults "${fault.name}": ${refText(fault.operation)} does not document the status ${status}. It documents: ${documented.join(', ')}`);
+      const key = opKey(op.method, op.path);
+      this.faults.set(key, [...(this.faults.get(key) ?? []), { fault, status, seen: 0 }]);
+    }
+  }
+
+  /** The answer of a rule (a missing token, a fault, or a fixed response) before the scenarios see the request. */
+  private async ruleResponse(specName: string, operations: IHttpOperation[], operation: IHttpOperation, request: IHttpRequest, label: string): Promise<GatewayResponse | undefined> {
+    if (this.requireToken && !this.tokenOperations.has(operation)) {
+      const authorization = Object.entries(request.headers ?? {}).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
+      const token = /^Bearer\s+(.+)$/i.exec(authorization ?? '')?.[1];
+      if (token === undefined || !this.tokens.has(token)) {
+        this.log('warn', `${label}: the bearer token was not issued by Folly`);
+        const documented = await this.prism.request(operations, request, { ...defaultPrismConfig, mock: { dynamic: false, code: 401 } });
+        if (documented.ok && documented.response.statusCode === 401) return serialize(documented.response);
+        return problemFromTemplate(UNAUTHORIZED, 'The bearer token was not issued by Folly.');
+      }
+    }
+    const key = opKey(operation.method, operation.path);
+    for (const active of this.faults.get(key) ?? []) {
+      if (active.fault.when && matchProblems(active.fault.when, request).length > 0) continue;
+      const n = ++active.seen - active.fault.skip;
+      if (n < 1 || (active.fault.times !== undefined && n > active.fault.times)) continue;
+      this.log('info', `${label} -> ${active.status} (fault ${active.fault.name})`);
+      const failure = await this.prism.request(operations, request, { ...defaultPrismConfig, mock: { dynamic: false, code: active.status } });
+      if (failure.ok && failure.response.statusCode === active.status) return serialize(failure.response);
+      return problemFromTemplate(UNPROCESSABLE_ENTITY, `The fault "${active.fault.name}" could not build the ${active.status} response.`);
+    }
+    const fixed = this.fixed.get(key);
+    if (fixed) {
+      this.log('info', `${label} -> ${fixed.status} (fixed ${fixed.name})`);
+      return { status: fixed.status, headers: { 'content-type': 'application/json', ...lowerCaseKeys(fixed.headers) }, body: JSON.stringify(fixed.body) };
+    }
+    return undefined;
   }
 
   /** The number of resource types that the store keeps. */
@@ -203,6 +290,9 @@ export class Gateway {
     };
 
     const operation = route.operations.find((o) => o.method === method);
+    const ruled = operation ? await this.ruleResponse(route.spec.name, operations, operation, prismRequest, label) : undefined;
+    if (ruled) return ruled;
+
     const routed = operation ? await this.engine?.route(route.spec.name, operation, prismRequest) : undefined;
     if (routed?.response) {
       this.log('info', `${label} -> ${routed.response.status} (scenario ${routed.scenario})`);
@@ -237,6 +327,13 @@ export class Gateway {
       // Prism sends a response from the spec examples even when the example does not match the
       // response schema of the spec. Folly keeps this behavior and logs the violation.
       this.log('warn', `${label}: the response from ${route.spec.name} does not match its own schema`, validations.output);
+    }
+
+    // A token request that no scenario answered: the example of the spec, with a new token that later requests can use.
+    if (operation && this.tokenOperations.has(operation) && typeof response.body === 'object' && response.body !== null && 'access_token' in response.body) {
+      const token = this.tokens.mint();
+      this.tokens.add(token);
+      response = { ...response, body: { ...response.body, access_token: token } };
     }
 
     // Resources of this run: a create makes a new resource, and a read, an update, and a delete use it.

@@ -2,10 +2,10 @@ import { randomInt, randomUUID } from 'node:crypto';
 import jsonPatch from 'fast-json-patch';
 import type { Operation } from 'fast-json-patch';
 import { extractPathParams } from '../path.js';
-import { writePointer } from '../scenario/expressions.js';
+import { UNKNOWN, readPointer, writePointer } from '../scenario/expressions.js';
 import type { IHttpOperation, IHttpRequest, IHttpResponse } from '../prism.js';
 import { ScenarioError } from '../scenario/errors.js';
-import { GONE, advance } from './behavior.js';
+import { GONE, advance, applyCompute } from './behavior.js';
 import type { ResourceBehavior } from './behavior.js';
 
 type Obj = Record<string, unknown>;
@@ -101,10 +101,10 @@ function paramFormat(operations: IHttpOperation[], itemPath: string, name: strin
 /** States that mean "deleted", best first. */
 const DELETED_STATES = [/^DEPROVISIONED$/i, /^DELETED$/i, /^TERMINATED$/i, /^REMOVED$/i, /^DECOMMISSIONED$/i, /^CANCEL+ED$/i];
 
-type JsonSchema = { properties?: Record<string, JsonSchema & { enum?: unknown[] }>; allOf?: JsonSchema[]; enum?: unknown[] };
+export type JsonSchema = { properties?: Record<string, JsonSchema & { enum?: unknown[] }>; allOf?: JsonSchema[]; enum?: unknown[] };
 
 /** The properties of a schema, with the properties of its `allOf` members. */
-function schemaProperties(schema: JsonSchema | undefined): Record<string, JsonSchema & { enum?: unknown[] }> {
+export function schemaProperties(schema: JsonSchema | undefined): Record<string, JsonSchema & { enum?: unknown[] }> {
   if (!schema) return {};
   return Object.assign({}, ...(schema.allOf ?? []).map(schemaProperties), schema.properties ?? {});
 }
@@ -394,6 +394,11 @@ export class ResourceStore {
       if (behavior) {
         Object.assign(reply, clone(behavior.onCreate));
         Object.assign(resource, clone(behavior.onCreate));
+        applyCompute(behavior.compute, resource, randomUUID);
+        // The reply shows the computed values too. Copy the lists that the reply has from the resource, so that generated ids are the same.
+        for (const rule of behavior.compute) {
+          if (readPointer(reply, rule.each) !== UNKNOWN) writePointer(reply, rule.each, clone(readPointer(resource, rule.each)));
+        }
       }
       // The id of the new resource is in the Location header too (some clients read only that).
       const location = `${request.url.path.replace(/\/+$/, '')}/${id}`;
@@ -466,7 +471,10 @@ export class ResourceStore {
     else if (role === 'replace' && isObj(request.body)) next = overlay(clone(resource.body), request.body, false);
     else return undefined;
     next[kind.idProperty as string] = resource.body[kind.idProperty as string];
-    if (behavior && view) next[prop] = target?.onUpdate ?? view.state;
+    if (behavior && view) {
+      next[prop] = target?.onUpdate ?? view.state;
+      applyCompute(behavior.compute, next, randomUUID);
+    }
     const changed = etagHeader(response, resource, resource.revision + 1);
     return {
       body: hasId ? clone(next) : response.body,

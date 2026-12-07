@@ -1,0 +1,94 @@
+openapi: 3.0.3
+info:
+  title: Profiles
+  version: 1.0.0
+servers:
+  - url: https://profiles.example.test
+paths:
+  /profiles:
+    post:
+      operationId: createProfile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Profile' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+              example:
+                uuid: 0a1b2c3d-1111-4222-8333-444455556666
+                name: example
+                state: ACTIVE
+                metros: [{ code: SV, name: Silicon Valley }]
+                configs: [{ uuid: 2a1b2c3d-1111-4222-8333-444455556666, type: DOT1Q }]
+  /profiles/{profileId}:
+    parameters:
+      - name: profileId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getProfile
+      responses:
+        '200':
+          description: The profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+              example:
+                uuid: 0a1b2c3d-1111-4222-8333-444455556666
+                name: example
+                state: ACTIVE
+                metros: [{ code: SV, name: Silicon Valley }]
+                configs: [{ uuid: 2a1b2c3d-1111-4222-8333-444455556666, type: DOT1Q }]
+    put:
+      operationId: putProfile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Profile' }
+      responses:
+        '200':
+          description: Replaced
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+              example:
+                uuid: 0a1b2c3d-1111-4222-8333-444455556666
+                name: example
+                state: ACTIVE
+                metros: [{ code: SV, name: Silicon Valley }]
+                configs: [{ uuid: 2a1b2c3d-1111-4222-8333-444455556666, type: DOT1Q }]
+        '503':
+          description: Unavailable
+          content:
+            application/json:
+              schema: { type: object }
+              example: { error: unavailable }
+components:
+  schemas:
+    Profile:
+      type: object
+      properties:
+        uuid: { type: string, format: uuid }
+        name: { type: string }
+        state: { type: string }
+        metros:
+          type: array
+          items:
+            type: object
+            properties:
+              code: { type: string }
+              name: { type: string }
+        configs:
+          type: array
+          items:
+            type: object
+            properties:
+              uuid: { type: string, format: uuid }
+              type: { type: string }

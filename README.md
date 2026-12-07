@@ -124,7 +124,45 @@ resources:
 - `onDelete` and `onUpdate` (a PATCH or a PUT) set the state after that call. A state without an `after` rule stays until a call changes it. A resource without `onDelete` for its state is deleted as for a resource without a lifecycle.
 - A create under a parent (the collection path is under the item path of another resource type) gets a 404 when the parent does not exist or is gone.
 - The status codes are the ones that the spec documents for each operation.
-- A `resources` entry and a scenario cannot share an operation. A create request that no scenario accepts gets a 422, so a test that creates the resource must not have a scenario that starts with the same `POST`.
+- A `resources` entry and a scenario can share an operation. A scenario that accepts a request (by its `match` rule, or by the run that owns the id) answers it. A request that no scenario accepts goes to the store.
+- `compute` adds the values that the API computes from the request, to a new resource and again after a PUT or a PATCH. `each` is a JSON pointer to a list in the resource. For each item, `lookup: <property>` with a `table` copies the values of the table entry that the property selects, and `generate: <property>` sets a new UUID when the item has no value there:
+
+  ```yaml
+  compute:
+    - each: /metros
+      lookup: code
+      table: { SV: { name: Silicon Valley, displayName: Silicon Valley } }
+    - each: /accessPointTypeConfigs
+      generate: uuid
+  ```
+
+### Tokens, fixed responses, and faults (prototype)
+
+None of these needs a workflow.
+
+- **Tokens.** A `POST` operation whose success response has an `access_token` is a token request. When no scenario answers it, Folly sends the example of the spec with a new, unique token. With `requireToken: true`, every other request needs a token that Folly issued, or it gets the 401 of the spec. A token that a scenario issued does not count.
+- **Fixed responses.** `fixed` makes an operation answer every request with the same response. Use it for a response that is not a resource, such as a list of accounts. Folly does not check the body against the spec.
+
+  ```yaml
+  fixed:
+    - operation: GET /ne/v1/accounts/{metro}
+      status: 200            # default: 200
+      headers: { x-example: a }
+      body: { accounts: [] }
+  ```
+- **Faults.** `faults` makes requests to an operation fail with a status that the operation documents. Without `status`, Folly uses the lowest documented 4xx other than 401 and 403, or else the lowest 5xx. `when` is a `match` rule: only the requests that satisfy it count. `skip` lets the first N counted requests succeed, and `times` limits how many fail after that. A fault with `times: 1` is a transient failure: the retry of the client works.
+
+  ```yaml
+  faults:
+    - operation: PUT /fabric/v4/serviceProfiles/{uuid}
+      status: 503
+      when: { body: { /name: { regex: '^tfacc-fail-' } } }
+      skip: 0
+      times: 1
+  ```
+
+  A fault comes before a scenario or the store. A request that is not valid for the spec gets Prism's error response, not the fault.
+
 
 ### How Folly reads an Arazzo workflow
 
