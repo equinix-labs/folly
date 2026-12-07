@@ -103,6 +103,29 @@ folly serve [--out specs] [--only fabricv4,accesstokenv1] [--port 4010] [--host 
 - `GET /__folly/health` answers 200 when Folly is ready. A CI job can wait for it.
 - Responses that Folly sends for an invalid request or an unknown path are Prism problem-details responses. A path that no loaded spec describes gets a 404.
 
+### Resource lifecycles (prototype)
+
+A scenario describes the calls of one test, in order. A `resources` entry describes how the resources of one collection behave, in any order of calls. It needs no Arazzo workflow:
+
+```yaml
+resources:
+  - name: route-aggregation-rule
+    collection: POST /fabric/v4/routeAggregations/{routeAggregationId}/routeAggregationRules
+    onCreate: { state: PROVISIONING }       # values that a new resource gets
+    lifecycle:
+      PROVISIONING:   { after: { reads: 1 }, to: PROVISIONED }
+      PROVISIONED:    { onUpdate: PROVISIONING, onDelete: DEPROVISIONING }
+      DEPROVISIONING: { after: { reads: 1 }, to: gone }
+    gone: { errorCode: EQ-3044402 }         # the error code of the 404 that a gone resource gets
+```
+
+- `collection` is the `POST` operation that creates the resources. Folly must keep resources for it (see "Resource store").
+- `after: { reads: N }, to: S`: after N reads in this state, the resource moves to `S`. The N reads still show the old state. `gone` is the end of a lifecycle: a read gets the 404 of the spec, with the `errorCode` of `gone` in the first error.
+- `onDelete` and `onUpdate` (a PATCH or a PUT) set the state after that call. A state without an `after` rule stays until a call changes it. A resource without `onDelete` for its state is deleted as for a resource without a lifecycle.
+- A create under a parent (the collection path is under the item path of another resource type) gets a 404 when the parent does not exist or is gone.
+- The status codes are the ones that the spec documents for each operation.
+- A `resources` entry and a scenario cannot share an operation. A create request that no scenario accepts gets a 422, so a test that creates the resource must not have a scenario that starts with the same `POST`.
+
 ### How Folly reads an Arazzo workflow
 
 Folly acts as the server side of the workflow. The Arazzo document describes what a client does. Folly turns each step into an expected request and a planned response.

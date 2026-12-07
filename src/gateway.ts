@@ -131,6 +131,10 @@ export class Gateway {
         (message) => log('info', message),
       );
     }
+    if (options.config?.resources.length) {
+      if (!gateway.store) throw new Error('The configuration has "resources", and "stateful: false" turns the resource store off');
+      gateway.store.useBehaviors(options.config.resources);
+    }
     if (options.config?.scenarios.length) {
       gateway.engine = await ScenarioEngine.create(
         options.config,
@@ -243,7 +247,7 @@ export class Gateway {
       : undefined;
     if (shaped && 'notFound' in shaped) {
       this.log('info', `${label} -> 404 (no such resource)`);
-      return this.notFound(route.spec.name, prismRequest, `The resource ${request.path} does not exist.`);
+      return this.notFound(route.spec.name, prismRequest, `The resource ${request.path} does not exist.`, shaped.errorCode);
     }
     if (shaped && 'invalid' in shaped) {
       this.log('info', `${label} -> 422 (${shaped.invalid})`);
@@ -257,9 +261,14 @@ export class Gateway {
   }
 
   /** The 404 that the spec documents for the operation, or a generated 404. */
-  private async notFound(specName: string, request: IHttpRequest, detail: string): Promise<GatewayResponse> {
+  private async notFound(specName: string, request: IHttpRequest, detail: string, errorCode?: string): Promise<GatewayResponse> {
     const documented = await this.prism.request(this.operations.get(specName) ?? [], request, { ...defaultPrismConfig, mock: { dynamic: false, code: 404 } });
-    if (documented.ok && documented.response.statusCode === 404) return serialize(documented.response);
+    if (documented.ok && documented.response.statusCode === 404) {
+      // The error code of a resource that is gone comes from the configuration, because the example of the spec has another code.
+      const first = Array.isArray(documented.response.body) ? (documented.response.body[0] as unknown) : undefined;
+      if (errorCode && typeof first === 'object' && first !== null) (first as Record<string, unknown>).errorCode = errorCode;
+      return serialize(documented.response);
+    }
     return problemFromTemplate(NOT_FOUND, detail);
   }
 }

@@ -1,0 +1,153 @@
+openapi: 3.0.3
+info:
+  title: Tenants and seats
+  version: 1.0.0
+servers:
+  - url: https://tenants.example.test
+paths:
+  /tenants:
+    post:
+      operationId: createTenant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tenant' }
+              example: { uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: PROVISIONING }
+  /tenants/{tenantId}:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getTenant
+      responses:
+        '200':
+          description: The tenant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tenant' }
+              example: { uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: PROVISIONED }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Error' } }
+              example: [{ errorCode: T-404, errorMessage: No such tenant }]
+    delete:
+      operationId: deleteTenant
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tenant' }
+              example: { uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: DEPROVISIONING }
+  /tenants/{tenantId}/seats:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: createSeat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label]
+              properties:
+                label: { type: string }
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Seat' }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example, state: PROVISIONING }
+        '404':
+          description: No such tenant
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Error' } }
+              example: [{ errorCode: T-404, errorMessage: No such tenant }]
+  /tenants/{tenantId}/seats/{seatId}:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: seatId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getSeat
+      responses:
+        '202':
+          description: The seat (this API answers 202 for a read)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Seat' }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example, state: PROVISIONED }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Error' } }
+              example: [{ errorCode: T-404, errorMessage: No such seat }]
+    patch:
+      operationId: patchSeat
+      requestBody:
+        required: true
+        content:
+          application/json-patch+json:
+            schema: { type: array, items: { type: object } }
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Seat' }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example, state: PROVISIONING }
+    delete:
+      operationId: deleteSeat
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Seat' }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example, state: DEPROVISIONING }
+components:
+  schemas:
+    Tenant:
+      type: object
+      properties:
+        uuid: { type: string, format: uuid }
+        name: { type: string }
+        state: { type: string, enum: [PROVISIONING, PROVISIONED, DEPROVISIONING, DEPROVISIONED] }
+    Seat:
+      type: object
+      properties:
+        uuid: { type: string, format: uuid }
+        label: { type: string }
+        state: { type: string, enum: [PROVISIONING, PROVISIONED, DEPROVISIONING] }
+    Error:
+      type: object
+      properties:
+        errorCode: { type: string }
+        errorMessage: { type: string }

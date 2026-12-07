@@ -4,6 +4,9 @@ import type { Operation } from 'fast-json-patch';
 import { extractPathParams } from '../path.js';
 import { writePointer } from '../scenario/expressions.js';
 import type { IHttpOperation, IHttpRequest, IHttpResponse } from '../prism.js';
+import { ScenarioError } from '../scenario/errors.js';
+import { GONE, advance } from './behavior.js';
+import type { ResourceBehavior } from './behavior.js';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -51,7 +54,7 @@ export type ShapeResult =
   /** The body to send, and headers to add. Call `commit` when Folly sends the response. */
   | { body: unknown; commit: () => void; headers?: Record<string, string> }
   /** No such resource. */
-  | { notFound: true }
+  | { notFound: true; errorCode?: string }
   /** The request cannot change the resource, for example a patch with a path that does not exist. */
   | { invalid: string };
 
@@ -70,6 +73,10 @@ interface Resource {
   deleted: boolean;
   /** Starts at 1. Each update or replace adds 1. A response with a documented ETag header carries it. */
   revision: number;
+  /** For a resource with a lifecycle: the reads in the current state. */
+  readsInState: number;
+  /** For a resource with a lifecycle: the lifecycle has ended, and a read gets a 404. */
+  gone: boolean;
 }
 
 /** The ETag header of a response, when the spec documents one: the revision of the resource. */
@@ -215,6 +222,7 @@ export class ResourceStore {
   private readonly byCollection = new Map<string, ResourceKind>();
   private readonly byItem = new Map<string, ResourceKind>();
   private counter = 1000;
+  private readonly behaviors = new Map<ResourceKind, ResourceBehavior>();
   /**
    * Keep the kinds for which Folly finds the id property in a sample body of the create response.
    * A kind without an id property keeps no resources, so its operations return the spec example.
@@ -305,6 +313,28 @@ export class ResourceStore {
     for (const { pointer, value } of sets) writePointer(resource.body, pointer, clone(value));
   }
 
+  /** Give the resources of some collections a lifecycle. Throws when a collection is not one that Folly keeps resources for. */
+  useBehaviors(behaviors: ResourceBehavior[]): void {
+    for (const behavior of behaviors) {
+      const kind = this.kinds.find((k) => k.collectionPath === behavior.collection);
+      if (!kind) {
+        const known = this.kinds.map((k) => k.collectionPath).join(', ');
+        throw new ScenarioError(`resources: "${behavior.name}" names the collection ${behavior.collection}, and Folly keeps no resources for it. It keeps: ${known}`);
+      }
+      this.behaviors.set(kind, behavior);
+    }
+  }
+
+  /** The create request names a parent (the collection is under the item path of another kind), and the parent does not exist or is gone. */
+  private parentMissing(kind: ResourceKind, request: IHttpRequest): boolean {
+    const parentItem = kind.collectionPath.slice(0, kind.collectionPath.lastIndexOf('/'));
+    const parent = this.kinds.find((k) => k.specName === kind.specName && k.itemPath === parentItem);
+    if (!parent) return false;
+    const id = extractPathParams(kind.collectionPath, request.url.path)[parent.idParam];
+    const found = id === undefined ? undefined : this.resources.get(parent)?.get(id);
+    return !found || found.gone;
+  }
+
   /** The number of resources of each kind that Folly keeps now. */
   count(kind: ResourceKind): number {
     return this.resources.get(kind)?.size ?? 0;
@@ -323,6 +353,8 @@ export class ResourceStore {
 
     if (role === 'create') {
       if (!isObj(response.body) || response.statusCode !== kind.createStatus) return undefined;
+      const behavior = options.scenario ? undefined : this.behaviors.get(kind);
+      if (behavior && this.parentMissing(kind, request)) return { notFound: true };
       const idProperty = kind.idProperty as string;
       const createBase = clone(response.body);
       const readBase = kind.readBase ? clone(kind.readBase) : undefined;
@@ -353,21 +385,59 @@ export class ResourceStore {
       let built = build(false);
       if (options.violations(built.reply) > before) built = build(true);
       const { reply, resource } = built;
+      if (behavior) {
+        Object.assign(reply, clone(behavior.onCreate));
+        Object.assign(resource, clone(behavior.onCreate));
+      }
       // The id of the new resource is in the Location header too (some clients read only that).
       const location = `${request.url.path.replace(/\/+$/, '')}/${id}`;
-      return { body: clone(reply), headers: { location }, commit: () => void store.set(String(id), { body: resource, deleted: false, revision: 1 }) };
+      return { body: clone(reply), headers: { location }, commit: () => void store.set(String(id), { body: resource, deleted: false, revision: 1, readsInState: 0, gone: false }) };
     }
 
     const id = extractPathParams(op.path, request.url.path)[kind.idParam];
     const resource = id === undefined ? undefined : store.get(id);
     // A deleted resource is gone, except when the spec has a deleted state: then a read returns the resource with that state.
-    const gone = resource?.deleted && !options.scenario && (!kind.deleteState || role !== 'read');
-    if (!resource || gone) return options.scenario ? undefined : { notFound: true };
+    const gone = (resource?.deleted && !options.scenario && (!kind.deleteState || role !== 'read')) || resource?.gone;
+    const behavior = options.scenario ? undefined : this.behaviors.get(kind);
+    if (!resource || gone) {
+      if (options.scenario) return undefined;
+      return { notFound: true, ...(resource?.gone && behavior?.gone?.errorCode ? { errorCode: behavior.gone.errorCode } : {}) };
+    }
+    // The state after the reads that are due. A read, a delete, and a change all see this state.
+    const view = behavior ? advance(behavior, { state: resource.body[behavior.stateProperty], reads: resource.readsInState, gone: false }) : undefined;
+    if (behavior && view?.gone) {
+      resource.gone = true;
+      return { notFound: true, ...(behavior.gone?.errorCode ? { errorCode: behavior.gone.errorCode } : {}) };
+    }
+    const prop = behavior?.stateProperty as string;
     const hasId = isObj(response.body) && (kind.idProperty as string) in response.body;
 
     const etag = etagHeader(response, resource);
+    if (role === 'read' && view) {
+      const body = { ...clone(resource.body), [prop]: view.state };
+      return {
+        body,
+        ...(etag ? { headers: etag } : {}),
+        commit: () => {
+          resource.body[prop] = view.state;
+          resource.readsInState = view.reads + 1;
+        },
+      };
+    }
     if (role === 'read') return { body: clone(resource.body), ...(etag ? { headers: etag } : {}), commit: () => {} };
 
+    const target = behavior && view && typeof view.state === 'string' ? behavior.lifecycle[view.state] : undefined;
+    if (role === 'delete' && behavior && view && target?.onDelete !== undefined) {
+      const next = target.onDelete;
+      return {
+        body: response.body,
+        commit: () => {
+          resource.readsInState = 0;
+          if (next === GONE) resource.gone = true;
+          else resource.body[prop] = next;
+        },
+      };
+    }
     if (role === 'delete') {
       return {
         body: response.body,
@@ -390,6 +460,7 @@ export class ResourceStore {
     else if (role === 'replace' && isObj(request.body)) next = overlay(clone(resource.body), request.body, false);
     else return undefined;
     next[kind.idProperty as string] = resource.body[kind.idProperty as string];
+    if (behavior && view) next[prop] = target?.onUpdate ?? view.state;
     const changed = etagHeader(response, resource, resource.revision + 1);
     return {
       body: hasId ? clone(next) : response.body,
@@ -397,6 +468,7 @@ export class ResourceStore {
       commit: () => {
         resource.body = next;
         resource.revision++;
+        resource.readsInState = behavior && view && target?.onUpdate !== undefined ? 0 : (view?.reads ?? resource.readsInState);
       },
     };
   }

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ScenarioError } from './errors.js';
+import type { ResourceBehavior, StateRule } from '../state/behavior.js';
 import type { LoopConfig, MatchRule } from './runner.js';
 
 export interface ScenarioConfig {
@@ -31,6 +32,8 @@ export interface FollyConfig {
   /** Keep the resources that clients create (default: true). */
   stateful?: boolean;
   scenarios: ScenarioConfig[];
+  /** Lifecycles for the resources of some collections. */
+  resources: ResourceBehavior[];
 }
 
 const UNITS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
@@ -57,7 +60,7 @@ export function parseConfig(text: string, file: string): FollyConfig {
   const unknownKeys = (where: string, o: Obj, allowed: string[]) => {
     for (const k of Object.keys(o)) if (!allowed.includes(k)) problems.push(`${where}: unknown key "${k}"`);
   };
-  unknownKeys('config', raw, ['specs', 'stateful', 'scenarios']);
+  unknownKeys('config', raw, ['specs', 'stateful', 'scenarios', 'resources']);
   if (raw.stateful !== undefined && typeof raw.stateful !== 'boolean') problems.push('config: "stateful" must be true or false');
 
   const base = dirname(file);
@@ -146,12 +149,14 @@ export function parseConfig(text: string, file: string): FollyConfig {
     }
   }
   if (typeof raw.specs !== 'undefined' && typeof raw.specs !== 'string') problems.push('config: "specs" must be a string');
+  const resources = parseResources(raw.resources, problems);
   if (problems.length) throw new ScenarioError(`${file} is not a valid Folly configuration`, problems);
   return {
     file,
     ...(typeof raw.specs === 'string' ? { specs: resolve(base, raw.specs) } : {}),
     ...(typeof raw.stateful === 'boolean' ? { stateful: raw.stateful } : {}),
     scenarios,
+    resources,
   };
 }
 
@@ -180,4 +185,71 @@ function readRegex(where: string, value: unknown, problems: string[]): RegExp | 
     problems.push(`${where}: "${pattern}" is not a valid regular expression (${(e as Error).message})`);
     return undefined;
   }
+}
+
+/** The `resources` key: lifecycles for the resources of some collections. */
+function parseResources(raw: unknown, problems: string[]): ResourceBehavior[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    problems.push('resources: must be a list');
+    return [];
+  }
+  const out: ResourceBehavior[] = [];
+  const names = new Set<string>();
+  for (const [i, r] of raw.entries()) {
+    const where = `resources[${i}]`;
+    if (!isObj(r)) {
+      problems.push(`${where}: must be a mapping`);
+      continue;
+    }
+    for (const k of Object.keys(r)) if (!['name', 'collection', 'stateProperty', 'onCreate', 'lifecycle', 'gone'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
+    const name = typeof r.name === 'string' && r.name ? r.name : undefined;
+    if (!name) problems.push(`${where}: needs a "name"`);
+    else if (names.has(name)) problems.push(`${where}: the name "${name}" is used twice`);
+    else names.add(name);
+    const m = typeof r.collection === 'string' ? /^POST\s+(\/\S*)$/.exec(r.collection.trim()) : null;
+    if (!m) problems.push(`${where}: "collection" must look like "POST /path/of/the/collection"`);
+    if (r.stateProperty !== undefined && typeof r.stateProperty !== 'string') problems.push(`${where}: "stateProperty" must be a string`);
+    if (r.onCreate !== undefined && !isObj(r.onCreate)) problems.push(`${where}: "onCreate" must be a mapping of values`);
+    let gone: ResourceBehavior['gone'];
+    if (r.gone !== undefined) {
+      if (!isObj(r.gone) || (r.gone.errorCode !== undefined && typeof r.gone.errorCode !== 'string')) problems.push(`${where}.gone: must be a mapping, and "errorCode" must be a string`);
+      else gone = typeof r.gone.errorCode === 'string' ? { errorCode: r.gone.errorCode } : {};
+    }
+    const lifecycle: Record<string, StateRule> = {};
+    if (r.lifecycle !== undefined && !isObj(r.lifecycle)) problems.push(`${where}: "lifecycle" must be a mapping of states`);
+    for (const [state, rule] of Object.entries(isObj(r.lifecycle) ? r.lifecycle : {})) {
+      const rw = `${where}.lifecycle.${state}`;
+      if (!isObj(rule)) {
+        problems.push(`${rw}: must be a mapping`);
+        continue;
+      }
+      for (const k of Object.keys(rule)) if (!['after', 'to', 'onDelete', 'onUpdate'].includes(k)) problems.push(`${rw}: unknown key "${k}"`);
+      const parsed: StateRule = {};
+      for (const k of ['to', 'onDelete', 'onUpdate'] as const) {
+        const v = rule[k];
+        if (v === undefined) continue;
+        if (typeof v !== 'string' || !v) problems.push(`${rw}.${k}: must be a state name, or "gone"`);
+        else parsed[k] = v;
+      }
+      if (rule.after !== undefined) {
+        const reads = isObj(rule.after) ? rule.after.reads : undefined;
+        if (!isObj(rule.after) || typeof reads !== 'number' || !Number.isInteger(reads) || reads < 0) problems.push(`${rw}.after: must be { reads: <whole number of 0 or more> }`);
+        else parsed.after = { reads };
+        if (parsed.to === undefined) problems.push(`${rw}: "after" needs "to"`);
+      } else if (parsed.to !== undefined) problems.push(`${rw}: "to" needs "after"`);
+      lifecycle[state] = parsed;
+    }
+    if (name && m) {
+      out.push({
+        name,
+        collection: m[1] as string,
+        stateProperty: typeof r.stateProperty === 'string' ? r.stateProperty : 'state',
+        onCreate: isObj(r.onCreate) ? r.onCreate : {},
+        lifecycle,
+        ...(gone ? { gone } : {}),
+      });
+    }
+  }
+  return out;
 }

@@ -1,0 +1,46 @@
+/** The word for the end of a lifecycle: the resource is gone, and a read gets a 404. */
+export const GONE = 'gone';
+
+/** What happens to a resource while it is in one state. */
+export interface StateRule {
+  /** Move to `to` after clients read the resource this many times in this state. Reads in this state, not reads in all. */
+  after?: { reads: number };
+  to?: string;
+  /** The state after a delete. Without it, the delete works as the store does for a resource without a lifecycle. */
+  onDelete?: string;
+  /** The state after a PATCH or a PUT. */
+  onUpdate?: string;
+}
+
+/**
+ * How the resources of one collection behave. The states are values of a property of the resource
+ * (`state` by default). Folly keeps the request values and the id, as the store does for any resource.
+ */
+export interface ResourceBehavior {
+  name: string;
+  /** The path of the collection that a POST fills, for example `/fabric/v4/routeAggregations`. */
+  collection: string;
+  stateProperty: string;
+  /** Values that a new resource gets, in the create response and in the stored resource. */
+  onCreate: Record<string, unknown>;
+  lifecycle: Record<string, StateRule>;
+  /** What a read of a resource that is gone gets: the 404 of the spec, with this error code in the first error. */
+  gone?: { errorCode?: string };
+}
+
+/** The state of a resource after the reads that are due, and the count of reads in that state. Pure: it changes nothing. */
+export function advance(
+  behavior: ResourceBehavior,
+  current: { state: unknown; reads: number; gone: boolean },
+): { state: unknown; reads: number; gone: boolean } {
+  let { state, reads, gone } = current;
+  // A lifecycle that has a cycle of `after` rules with 0 reads would never end: stop after a fixed number of moves.
+  for (let moves = 0; !gone && moves < 32; moves++) {
+    const rule = typeof state === 'string' ? behavior.lifecycle[state] : undefined;
+    if (!rule?.after || rule.to === undefined || reads < rule.after.reads) break;
+    if (rule.to === GONE) gone = true;
+    else state = rule.to;
+    reads = 0;
+  }
+  return { state, reads, gone };
+}
