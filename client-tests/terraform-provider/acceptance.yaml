@@ -2,7 +2,7 @@
 # The values in `inputs` are the values of that test. Folly checks that the provider sends them.
 specs: ../../specs
 
-scenarios:
+flows:
   - name: auth
     flow: ../../flows/common/authenticate.arazzo.yaml
     workflow: authenticate

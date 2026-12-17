@@ -151,12 +151,12 @@ describe('the match key of the configuration', () => {
 
   it('reads body, query, and header rules', () => {
     const c = parseConfig(base('      body: { /name: x, /location/metroCode: SV }\n      query: { page: 1 }\n      header: { x-test: abc }\n'), '/tmp/folly.yaml');
-    expect(c.scenarios[0]?.match).toEqual({ body: { '/name': 'x', '/location/metroCode': 'SV' }, query: { page: '1' }, header: { 'x-test': 'abc' } });
+    expect(c.flows[0]?.match).toEqual({ body: { '/name': 'x', '/location/metroCode': 'SV' }, query: { page: '1' }, header: { 'x-test': 'abc' } });
   });
 
   it('reads a regex in body, query, and header rules', () => {
     const c = parseConfig(base('      body: { /name: { regex: \'^tfacc-\' } }\n      query: { page: { regex: \'^[0-9]+$\' } }\n      header: { x-test: { regex: abc } }\n'), '/tmp/folly.yaml');
-    expect(c.scenarios[0]?.match).toEqual({ body: { '/name': /^tfacc-/ }, query: { page: /^[0-9]+$/ }, header: { 'x-test': /abc/ } });
+    expect(c.flows[0]?.match).toEqual({ body: { '/name': /^tfacc-/ }, query: { page: /^[0-9]+$/ }, header: { 'x-test': /abc/ } });
   });
 
   it.each([

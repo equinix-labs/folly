@@ -46,9 +46,9 @@ export class ScenarioEngine {
       return d;
     };
 
-    const names = new Set(config.scenarios.map((s) => s.name));
+    const names = new Set(config.flows.map((s) => s.name));
     const issuers = new Map<string, TokenStore>();
-    for (const s of config.scenarios) {
+    for (const s of config.flows) {
       if (!s.auth) continue;
       if (!names.has(s.auth)) problems.push(`scenario "${s.name}": "auth" names the scenario "${s.auth}", and it does not exist`);
       else if (s.auth === s.name) problems.push(`scenario "${s.name}": "auth" cannot name the scenario itself`);
@@ -57,7 +57,7 @@ export class ScenarioEngine {
 
     const scenarios: Scenario[] = [];
     const byOperation = new Map<string, Scenario[]>();
-    for (const c of config.scenarios) {
+    for (const c of config.flows) {
       try {
         const arazzo = await doc(c.flow);
         const env = {

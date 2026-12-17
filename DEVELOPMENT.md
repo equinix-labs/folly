@@ -13,7 +13,13 @@ This file tracks the plan, the Prism behavior that the design relies on, and ope
 | 4. Failure outcomes (done) | `outcome: failure`, `failAt`, `failWith`. | A test fails at each step of `cloudRouterLifecycle`. |
 | 5. Client test (done for one acceptance test) | Run the Terraform provider against Folly. Done: the provider functions (`client-tests/terraform-provider`: success, create fails, update fails) and the upstream acceptance test `TestAccCloudRouterCreateOnlyRequiredParameters_PFCR` with scenarios, in the success outcome and in two failure outcomes. Not done: the other Cloud Router acceptance tests (see "Terraform acceptance tests"). | The upstream Cloud Router acceptance tests pass in the success outcome. |
 | 6. Resource state (done) | A per-run store of the resources that Folly created, so that responses stay consistent (see "Resource state" below). | Two creates return different ids, and a read returns the values of the create call. |
-| 7. Package | Dockerfile (InfoSec base image), CI, usage guide. | The image builds and passes the tests in CI. |
+| 7. Resource state machines (done, prototype) | `resources` entries in the configuration: states that change after reads, `onCreate` values, `onUpdate`, `onDelete`, `gone`, a 404 for a create under a missing parent, and computed values (`compute`). A request that no scenario accepts goes to the store. | A resource moves through its states without an Arazzo workflow. |
+| 8. Tokens, fixed responses, and faults (done, prototype) | `tokens`, `requireToken`, `fixed`. | A client gets a token without an `auth` scenario. |
+| 9. Seeds and list rules (done, prototype) | `seed`, `lists`, `key`, and `path` in `match`. List and search responses are made from the store. `fixed` logs a deprecation warning. | A seeded account list passes on the real Network Edge spec. |
+| 10. Scenario files (done, prototype) | A root file names a directory of scenario files. Slots, instances, `when` with references, per-slot lifecycles, scenario list rules, `faults` in slots (`on`, `status`, `when`, `skip`, `times`), and `after: { duration }` in lifecycles. The old `scenarios:` list of Arazzo flows is now `flows:` (the old key still works and logs a deprecation `warn`). | Two instances of two scenarios with different lifecycles run at the same time. |
+| 11. Package | Dockerfile (InfoSec base image), CI, usage guide. | The image builds and passes the tests in CI. |
+
+Direction: direct configuration (phases 7 to 10) is the main way to set up Folly. Arazzo describes a client and Folly is a server, so flow support (phases 3 and 4, and the runs below) can be deprecated or removed. The client tests still use scenarios. Before Folly removes them, the state machines must cover what those tests need: the order of calls, polling loops, and failure at a chosen step.
 
 Self-test option: Redocly Respect runs an Arazzo workflow as a client. Folly can serve the same workflow, and Respect can call it.
 
@@ -55,7 +61,7 @@ The flow `terraformAcceptanceCycle` lists the requests in the order that the pro
 |---|---|
 | `TestAccCloudRouterCreateOnlyRequiredParameters_PFCR` | Passes (about 150 seconds). |
 | `TestAccCloudRouterCreateMixedParameters_PFCR` | Fails: `location.0.region` is empty. The test expects `AMER` and `Silicon Valley` for metro `SV`. The request has only the metro code, and the real API adds the region and the metro name from its own data. Folly has no reference data. |
-| `TestAccDataSourceFabricCloudRouter_PFCR` | Fails: `POST /fabric/v4/routers/search` returns the spec example (`My-Cloud-Router`). The test expects the router that it created (`Test_PFCR`). Search responses are not made from the store yet. |
+| `TestAccDataSourceFabricCloudRouter_PFCR` | Fails: `POST /fabric/v4/routers/search` returns the spec example (`My-Cloud-Router`). The test expects the router that it created (`Test_PFCR`). A seed and a list rule for the search operation can fix this (see "Resource state"). |
 | `TestAccFabricCreateCloudRouter2PortConnection_PFCR` | Not tried. It needs ports and connections. |
 
 A plain run sends 11 requests beyond the token calls: one create, five reads, one `PATCH`, two reads, one `DELETE`, and two reads.
@@ -64,7 +70,7 @@ Two behaviors came from this work:
 - **A delete keeps the resource readable.** The provider waits for the state `DEPROVISIONED` after a delete, and it treats a 404 as an error. The store now sets the deleted state that the spec lists (`state` or `status` with a value such as `DEPROVISIONED`, `DELETED`, or `CANCELLED`) and keeps the resource readable. 26 of the 48 resource types have such a value. A type without one still gets a 404 after a delete.
 - **Server-computed values are missing.** Anything that the real API computes and the request does not carry (the region of a metro, for example) has the value of the spec example. Options: a small reference data file (for example `metros`), or rules in the configuration that set values when a condition on the request holds.
 
-## Runs of a scenario
+## Runs of a flow (the old scenario)
 
 Implemented in `src/scenario/runner.ts` (`Scenario`, `Run`) and `src/scenario/engine.ts` (`route`). A `Scenario` is a template with static analysis (loops, failure, token step). A `Run` holds the state of one execution: the plan, the position, and the loop counters. Routing of a request:
 
@@ -77,6 +83,18 @@ A run is kept after the first request that moves it on, and removed when it fini
 
 A scenario is checked at startup: a step after the first must have a path parameter that is not a literal, because the id in the path is what ties a request to its run. A scenario with more than one run per resource type is the case that `match` is for. There is no limit on the number of runs.
 
+## Scenario files and instances
+
+Implemented in `src/instances/files.ts` (parsing and loading) and `src/instances/instances.ts` (the instances at run time). Notes for the next developer:
+
+- **Parsing.** `parseScenarioFile` reuses `parseResources`, `parseMatch`, and `parseLists` from `src/scenario/config.ts`. A slot becomes a `ResourceBehavior` named `<scenario>.<slot>`. `loadConfig` reads the files that the `scenarios` key names. `parseConfig` only records the paths, and a test attaches parsed files to `config.scenarioFiles`.
+- **Choosing a slot.** `Instances.chooseCreate` runs before the store shapes a create response. For each scenario, in file order, it tries the empty slots of the active instances (the oldest first), and then the first slot of the scenario, which starts a new instance. The instance exists only after the store kept the resource (`Instances.bind`), so a failed create leaves no instance.
+- **Ownership.** The store keeps the lifecycle of the slot on the resource (`Resource.behavior`). A read, a change, a delete, and a list use it before the lifecycle of the collection.
+- **References.** `Instances.resolve` reads `$slot` (the id) and `$slot.a.b` (a property of the stored body). `when` values are resolved for each instance before `matchProblems` runs. A reference to an empty slot makes the rule fail for that instance.
+- **Lists.** `Instances.chooseList` finds the rule and the ids. `Gateway.listResponse` then builds the response as it does for a root rule. A scenario rule comes first.
+- **Time.** `advance` takes the clock. A resource keeps `since`, the time at which it entered its state. A timed move happens at `since + duration`, so a chain of timed states does not depend on the time of a read.
+- **Not done:** an instance never ends (a deleted resource stays in its slot), a fault cannot test the state of a resource, and `--config` takes one root file.
+
 ## Resource state
 
 Implemented in `src/state/store.ts`. The README describes the behavior for users. Notes for the next developer:
@@ -86,9 +104,13 @@ Implemented in `src/state/store.ts`. The README describes the behavior for users
 - **Values of the request.** The create copies all values of the request into the response, then checks the response against the schema. If that adds a violation (for example a property that the schema forbids), Folly copies only the properties that the example has.
 - **Commit.** A create, a patch, and a delete take effect only after the response passed the checks. A request that a scenario refuses does not change the store.
 - **Scenarios.** In a scenario the flow decides what exists. A read of a resource that Folly does not keep gets the body from the spec example, and the flow's criteria still set the fields. The echo criteria in the Cloud Router flows are redundant with the store. They stay so that `stateful: false` still works for the provider test.
-- **Deleted resources.** A delete marks the resource. A read outside a scenario gets a 404. A scenario still reads it, so a flow can poll `DEPROVISIONING` and `DEPROVISIONED`.
+- **Deleted resources.** A delete marks the resource. If the spec lists a deleted state (see `deleteStateOf`), a read returns that state. Otherwise a read outside a scenario gets a 404. A scenario still reads it, so a flow can poll `DEPROVISIONING` and `DEPROVISIONED`. A `resources` entry with `onDelete` or `gone` replaces this default for its collection.
+- **State machines.** `src/state/behavior.ts` holds the pure part (`advance`, `applyCompute`), and `src/scenario/config.ts` parses the `resources` key. The count of reads is per state: it resets when the state changes. `advance` stops after 32 moves, so a cycle of `after: { reads: 0 }` rules cannot loop for ever.
+- **Rules before scenarios.** `Gateway.ruleResponse` runs first: the token check, then fixed responses. The faults of scenario slots run next (`Gateway.faultResponse`, `Instances.faultFor`), after the slot of a create is chosen. A fault counts only requests that pass its `when`. A request that is not valid for the spec gets the Prism error and not the fault. Folly has no root `faults` key: a failure belongs to a scenario.
+- **Tokens.** `tokens` names the operations. At startup Folly checks that each one has `access_token` in its success response. A token that a scenario issued does not count for `requireToken`.
 - **Package.** `fast-json-patch` is a CommonJS package. Import it with a default import (`import jsonPatch from 'fast-json-patch'`), because Node cannot read its named exports. The unit tests (Vitest) did not show this. Running the compiled server did.
-- **Not done:** list and search responses (they return the spec example and do not contain the created resources), a limit on the number of resources, and a way to start Folly with resources that already exist.
+- **Seeds and lists.** `ResourceStore.seed` writes seeds into the store (a `scope` on each resource records its parents, so that a child list returns only the children of one parent). `ResourceStore.list` selects the resources of a rule. `src/state/lists.ts` finds the list in the example body and sets `pagination.total`. `Gateway.listResponse` runs after the scenarios and before the plain Prism path. An entry with `key` and no `collection` keeps its seeds in a separate map (`seedOnly`), because discovery finds no kind for it, and the seeds are checked against the list schema only when a list is built.
+- **Not done:** filters and sorting in list responses, a limit on the number of resources, and a way to start Folly with resources that already exist.
 
 ## Tests of the Terraform provider in its own CI
 
@@ -111,13 +133,16 @@ Provider tests that run against Folly with scenarios (provider `main`, plugin-te
 
 ## Open questions
 
-- Search responses: a Fabric search (`POST .../search` with a `filter`) must return the resources of the store that match. The filter language is the same in the Fabric specs (`property`, `operator`, `values`, nested `and` and `or`). Folly would need to read it.
-- Reference data: how does Folly get the values that the real API computes (the region and the name of a metro)? A data file in the configuration, or rules?
-- Should a search or list response contain the resources of the store? The filters and the paging of the real API would need support.
+- Filtering and sorting: list rules select resources by `when` and `return`. Real filters are not read. A Fabric search (`POST .../search` with a `filter`) must return the resources of the store that match. The filter language is the same in the Fabric specs (`property`, `operator`, `values`, nested `and` and `or`). Folly would need to read it.
+- Reference data: `compute` with `lookup` and `table` gives the values that the real API computes (the region and the name of a metro), but each configuration file must hold its own table. Should Folly read a shared data file (for example `metros`)?
+- Remove `fixed` after the client tests no longer use it. `TestAccDataSourceNetworkAccount_basic` can use a seed and a list rule.
+- A root list rule names ids, so a created resource is in a list only through `all`. A scenario list rule reaches created resources through references. Should a root rule be able to select resources by a property value (for example `metros` contains the path value)?
+- Should an instance end, so that a long run does not keep every instance in memory? Possible rules: when every resource of the instance is gone, or after a time.
+- Should a fault test the state of a resource (for example "fail the update while the router is `PROVISIONING`")?
 - Should Folly accept a list of resources that exist when it starts (a file), for tests that read before they create?
-- A failure outcome fails the step every time. A client that retries after a 5xx never succeeds. Should a failure be temporary (for example `failTimes: 2`, then the step succeeds)?
-- A failure response is the spec example for the status code. These examples do not describe the real cause, and some operations document no useful failure status. Should a scenario be able to set the failure body?
-- A scenario is strict: a request that is not the next expected step gets a 422. A real client can add requests that the flow does not list, for example a refresh read before an update. Does Folly need a tolerant mode for extra read requests (GET) that do not change the scenario?
+- A failure outcome of a scenario fails the step every time. A fault of a slot with `skip` and `times` is temporary. Should a flow get the same option, or do flows go away?
+- A failure response (a scenario outcome or a fault) is the spec example for the status code. These examples do not describe the real cause, and some operations document no useful failure status. Should a fault be able to set the failure body?
+- Should Folly deprecate and remove Arazzo scenarios? `tolerantReads` already works around the strict order (a request that is not the next step gets a 422). State machines do not have this problem, because they accept calls in any order.
 - Should an example that violates its own schema stay a warning (Prism behavior, the current choice), or should `folly serve` fail those responses? A failure would make about 11% of the catalog operations unusable until the spec is fixed. A spec audit command (`folly audit`) could list the affected operations.
 - Whether Prism's `dynamic: true` mode or the `exampleKey` option is useful for bodies without examples.
 - Failure cases that the provider handles on purpose. Example: the delete call returns error `EQ-3040055`, and the provider ignores it. Add these as named failure scenarios later.

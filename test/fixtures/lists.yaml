@@ -1,0 +1,195 @@
+openapi: 3.0.3
+info:
+  title: Gadgets, parts, and accounts
+  version: 1.0.0
+servers:
+  - url: https://lists.example.test
+paths:
+  /gadgets:
+    post:
+      operationId: createGadget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string } } }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gadget' }
+              example: { uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: ACTIVE }
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema: { type: array, items: { type: object } }
+              example: [{ errorCode: G-400 }]
+    get:
+      operationId: listGadgets
+      parameters:
+        - { name: offset, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: name, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: The gadgets
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GadgetList' }
+              example:
+                data: [{ uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: ACTIVE }]
+                pagination: { offset: 0, limit: 20, total: 1, next: /gadgets?offset=20 }
+  /gadgets/search:
+    post:
+      operationId: searchGadgets
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { filter: { type: object } } }
+      responses:
+        '200':
+          description: The matching gadgets
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GadgetList' }
+              example:
+                data: [{ uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: ACTIVE }]
+                pagination: { offset: 0, limit: 20, total: 1 }
+  /gadgets/{gadgetId}:
+    parameters:
+      - { name: gadgetId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getGadget
+      responses:
+        '200':
+          description: The gadget
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gadget' }
+              example: { uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: ACTIVE }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { type: array, items: { type: object } }
+              example: [{ errorCode: G-404 }]
+    put:
+      operationId: putGadget
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string } } }
+      responses:
+        '200':
+          description: Replaced
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gadget' }
+              example: { uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: ACTIVE }
+        '503':
+          description: Unavailable
+          content:
+            application/json:
+              schema: { type: array, items: { type: object } }
+              example: [{ errorCode: G-503 }]
+    delete:
+      operationId: deleteGadget
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gadget' }
+              example: { uuid: 0a1b2c3d-1111-4222-8333-444455556666, name: example, state: DELETED }
+  /gadgets/{gadgetId}/parts:
+    parameters:
+      - { name: gadgetId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: createPart
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, properties: { label: { type: string } } }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Part' }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example }
+    get:
+      operationId: listParts
+      responses:
+        '200':
+          description: The parts
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Part' } }
+              example: [{ uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example }]
+  /gadgets/{gadgetId}/parts/{partId}:
+    parameters:
+      - { name: gadgetId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: partId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getPart
+      responses:
+        '200':
+          description: The part
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Part' }
+              example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example }
+  /accounts/{region}:
+    get:
+      operationId: listAccounts
+      parameters:
+        - { name: region, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The accounts of a region
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountList' }
+              example:
+                data: [{ accountId: A-0, name: example, regions: [SV] }]
+                pagination: { offset: 0, limit: 20, total: 1 }
+components:
+  schemas:
+    Gadget:
+      type: object
+      properties:
+        uuid: { type: string, format: uuid }
+        name: { type: string }
+        state: { type: string, enum: [PROVISIONING, PROVISIONED, ACTIVE, DELETED] }
+    Part:
+      type: object
+      properties:
+        uuid: { type: string, format: uuid }
+        label: { type: string }
+    Pagination:
+      type: object
+      properties:
+        offset: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+        next: { type: string }
+    GadgetList:
+      type: object
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Gadget' } }
+        pagination: { $ref: '#/components/schemas/Pagination' }
+    Account:
+      type: object
+      required: [accountId, name]
+      properties:
+        accountId: { type: string }
+        name: { type: string }
+        regions: { type: array, items: { type: string } }
+    AccountList:
+      type: object
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Account' } }
+        pagination: { $ref: '#/components/schemas/Pagination' }

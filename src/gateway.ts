@@ -1,14 +1,19 @@
-import { NOT_FOUND, NO_PATH_MATCHED_ERROR, ProblemJsonError, UNAUTHORIZED, UNPROCESSABLE_ENTITY } from '@stoplight/prism-http';
+import { NOT_FOUND, NO_PATH_MATCHED_ERROR, ProblemJsonError, UNAUTHORIZED, UNPROCESSABLE_ENTITY, VIOLATIONS } from '@stoplight/prism-http';
 import { absoluteLocation, lowerCaseKeys, problemFromTemplate, serialize } from './http-response.js';
 import type { GatewayResponse } from './http-response.js';
 import type { LogFn } from './log.js';
 import { defaultFailureStatus, documentedStatuses, refText } from './mock-rules.js';
-import type { Fault, FixedResponse, OperationRef } from './mock-rules.js';
+import type { FixedResponse, ListRule, OperationRef } from './mock-rules.js';
 import { createPrism, defaultPrismConfig, loadOperations, validateResponse } from './prism.js';
 import type { IHttpOperation, IHttpRequest } from './prism.js';
 import type { FollyConfig } from './scenario/config.js';
 import { ScenarioEngine } from './scenario/engine.js';
 import { TokenStore, matchProblems } from './scenario/runner.js';
+import { findListPointer, fillList } from './state/lists.js';
+import type { ResourceBehavior } from './state/behavior.js';
+import { Instances } from './instances/instances.js';
+import type { SlotFault } from './instances/files.js';
+import type { CreateChoice } from './instances/instances.js';
 import { ResourceStore, discoverKinds, schemaProperties } from './state/store.js';
 import type { JsonSchema } from './state/store.js';
 
@@ -88,11 +93,10 @@ function hasAccessToken(op: IHttpOperation): boolean {
   );
 }
 
-interface ActiveFault {
-  fault: Fault;
-  status: number;
-  /** The requests that satisfied `when` so far. */
-  seen: number;
+/** The list rules of one operation, and the `resources` entry that owns them. */
+interface ActiveLists {
+  behavior: ResourceBehavior;
+  rules: ListRule[];
 }
 
 export class Gateway {
@@ -103,9 +107,10 @@ export class Gateway {
   private readonly tokenOperations = new Set<IHttpOperation>();
   private requireToken = false;
   private readonly fixed = new Map<string, FixedResponse>();
-  private readonly faults = new Map<string, ActiveFault[]>();
+  private readonly lists = new Map<string, ActiveLists>();
 
   private engine?: ScenarioEngine;
+  private instances?: Instances;
   private store?: ResourceStore;
 
   private constructor(
@@ -157,14 +162,39 @@ export class Gateway {
           return sample.ok ? sample.response.body : undefined;
         },
         (message) => log('info', message),
+        options.now,
       );
     }
     gateway.useRules(options.config, operationsByName);
     if (options.config?.resources.length) {
       if (!gateway.store) throw new Error('The configuration has "resources", and "stateful: false" turns the resource store off');
       gateway.store.useBehaviors(options.config.resources);
+      gateway.store.seed(options.config.resources, (kind, body) => {
+        const read = (operationsByName.get(kind.specName) ?? []).find((o) => o.path === kind.itemPath && o.method === 'get');
+        const status = read?.responses.map((r) => r.code).find((c) => /^2\d\d$/.test(c));
+        if (!read || !status) return [];
+        return validateResponse(read, { statusCode: Number(status), headers: { 'content-type': 'application/json' }, body }).map((v) => `${(v.path ?? []).join('/') || 'body'}: ${v.message}`);
+      });
+      await gateway.useLists(options.config.resources, operationsByName);
     }
-    if (options.config?.scenarios.length) {
+    for (const message of options.config?.deprecated ?? []) log('warn', message);
+    if (options.config?.scenarioFiles.length) {
+      if (!gateway.store) throw new Error('The configuration has scenario files, and "stateful: false" turns the resource store off');
+      for (const scenario of options.config.scenarioFiles) {
+        for (const slot of scenario.slots) {
+          if (!gateway.store.keeps(slot.behavior.collection as string)) {
+            const known = gateway.store.kinds.map((k) => k.collectionPath).join(', ');
+            throw new Error(`scenario "${scenario.name}" slot "${slot.name}" names the collection ${slot.behavior.collection}, and Folly keeps no resources for it. It keeps: ${known}`);
+          }
+        }
+        for (const slot of scenario.slots) {
+          for (const fault of slot.faults) gateway.checkSlotFault(`scenario "${scenario.name}" slot "${slot.name}"`, slot.behavior.collection as string, fault, operationsByName);
+        }
+        for (const rule of scenario.lists) await gateway.checkList(`scenario "${scenario.name}" list "${rule.name}"`, rule, operationsByName);
+      }
+      gateway.instances = new Instances(options.config.scenarioFiles, gateway.store, log);
+    }
+    if (options.config?.flows.length) {
       gateway.engine = await ScenarioEngine.create(
         options.config,
         {
@@ -190,7 +220,7 @@ export class Gateway {
     return found;
   }
 
-  /** Token requests, fixed responses, and faults. */
+  /** Token requests and fixed responses. */
   private useRules(config: FollyConfig | undefined, operationsByName: Map<string, IHttpOperation[]>): void {
     if (!config) return;
     for (const ref of config.tokens) {
@@ -200,22 +230,139 @@ export class Gateway {
     }
     this.requireToken = config.requireToken === true;
     if (this.requireToken && this.tokenOperations.size === 0) throw new Error('"requireToken" is true, and "tokens" names no operation that issues tokens');
+    if (config.fixed.length) this.log('warn', '"fixed" is deprecated. Use "seed" and "lists" in a "resources" entry: Folly then checks the response against the spec.');
     for (const f of config.fixed) {
       const op = this.operationOf(`fixed "${f.name}"`, f.operation, operationsByName);
       this.fixed.set(opKey(op.method, op.path), f);
     }
-    for (const fault of config.faults) {
-      const op = this.operationOf(`faults "${fault.name}"`, fault.operation, operationsByName);
-      const documented = documentedStatuses(op);
-      const status = fault.status ?? defaultFailureStatus(op);
-      if (status === undefined) throw new Error(`faults "${fault.name}": ${refText(fault.operation)} documents no failure status (a 4xx other than 401 and 403, or a 5xx). Set "status".`);
-      if (!documented.includes(status)) throw new Error(`faults "${fault.name}": ${refText(fault.operation)} does not document the status ${status}. It documents: ${documented.join(', ')}`);
-      const key = opKey(op.method, op.path);
-      this.faults.set(key, [...(this.faults.get(key) ?? []), { fault, status, seen: 0 }]);
+  }
+
+  /** List rules: check that each operation exists and that Folly finds the list in its response. */
+  private async useLists(behaviors: ResourceBehavior[], operationsByName: Map<string, IHttpOperation[]>): Promise<void> {
+    for (const behavior of behaviors) {
+      for (const rule of behavior.lists) {
+        const where = `resources "${behavior.name}" list "${rule.name}"`;
+        const op = await this.checkList(where, rule, operationsByName);
+        const key = opKey(op.method, op.path);
+        const known = this.lists.get(key);
+        if (known && known.behavior !== behavior) throw new Error(`${where}: the operation ${refText(rule.operation)} also has list rules in the entry "${known.behavior.name}". Put the rules of one operation in one entry.`);
+        this.lists.set(key, { behavior, rules: [...(known?.rules ?? []), rule] });
+      }
     }
   }
 
-  /** The answer of a rule (a missing token, a fault, or a fixed response) before the scenarios see the request. */
+  /** The operations of a collection for a role: the create operation, or the operations on the item path. */
+  private operationsForRole(collectionPath: string, role: SlotFault['on'], operationsByName: Map<string, IHttpOperation[]>): IHttpOperation[] {
+    const kind = this.store?.kinds.find((k) => k.collectionPath === collectionPath);
+    if (!kind) return [];
+    if (role === 'create') return [kind.createOp];
+    const methods = { read: ['get'], update: ['patch', 'put'], delete: ['delete'] }[role];
+    return (operationsByName.get(kind.specName) ?? []).filter((o) => o.path === kind.itemPath && methods.includes(o.method));
+  }
+
+  /** Check a fault of a slot: the collection must have an operation for the role, and every operation must document the status. */
+  private checkSlotFault(where: string, collectionPath: string, fault: SlotFault, operationsByName: Map<string, IHttpOperation[]>): void {
+    const ops = this.operationsForRole(collectionPath, fault.on, operationsByName);
+    if (ops.length === 0) throw new Error(`${where}: a fault "on: ${fault.on}" needs an operation for it on ${collectionPath}, and the spec has none`);
+    for (const op of ops) {
+      const status = fault.status ?? defaultFailureStatus(op);
+      const label = `${op.method.toUpperCase()} ${op.path}`;
+      if (status === undefined) throw new Error(`${where}: ${label} documents no failure status (a 4xx other than 401 and 403, or a 5xx). Set "status".`);
+      if (!documentedStatuses(op).includes(status)) throw new Error(`${where}: ${label} does not document the status ${status}. It documents: ${documentedStatuses(op).join(', ')}`);
+    }
+  }
+
+  /** Check a list rule against the specs. Throws when the operation does not exist, when `when.path` names a missing parameter, or when Folly finds no list in the response. */
+  private async checkList(where: string, rule: ListRule, operationsByName: Map<string, IHttpOperation[]>): Promise<IHttpOperation> {
+    const op = this.operationOf(where, rule.operation, operationsByName);
+    const template = [...op.path.matchAll(/\{([^}]+)\}/g)].map((m) => m[1]);
+    for (const name of Object.keys(rule.when?.path ?? {})) {
+      if (!template.includes(name)) throw new Error(`${where}: "when.path" names "${name}", and ${refText(rule.operation)} has no such path parameter`);
+    }
+    const spec = [...operationsByName].find(([, ops]) => ops.includes(op))?.[0] as string;
+    const sample = await this.prism.request(
+      operationsByName.get(spec) ?? [],
+      { method: op.method as IHttpRequest['method'], url: { path: op.path.replace(/\{[^}]+\}/g, 'x') }, headers: {} },
+      { ...defaultPrismConfig, validateRequest: false, checkSecurity: false, mock: { dynamic: false } },
+    );
+    if (!sample.ok || sample.response.statusCode < 200 || sample.response.statusCode >= 300) throw new Error(`${where}: ${refText(rule.operation)} has no success response with a body that Folly can build`);
+    if (findListPointer(sample.response.body, rule.items) === undefined) {
+      throw new Error(`${where}: Folly finds no list in the success response of ${refText(rule.operation)}. Set "items" to the JSON pointer of the list.`);
+    }
+    return op;
+  }
+
+  /** The response of a list rule: the resources of the store in the list of the spec example. Undefined when no rule names the operation. */
+  private async listResponse(specName: string, operations: IHttpOperation[], operation: IHttpOperation, request: IHttpRequest, label: string): Promise<GatewayResponse | undefined> {
+    if (!this.store) return undefined;
+    // A list rule of a scenario instance comes first. Then the list rules of the configuration.
+    const scoped = this.instances?.chooseList(operation, request, label);
+    const active = this.lists.get(opKey(operation.method, operation.path));
+    if (!scoped && !active) return undefined;
+    let rule: ListRule | undefined = scoped?.rule;
+    if (!scoped && active) {
+      const attempts: string[] = [];
+      rule = active.rules.find((r) => {
+        const problems = r.when ? matchProblems(r.when, request, operation.path) : [];
+        if (problems.length) attempts.push(`${r.name}: ${problems.join('; ')}`);
+        return problems.length === 0;
+      });
+      if (!rule) {
+        // No rule takes the request, so it goes the plain way: the store and the spec example.
+        this.log('warn', `${label}: no list rule matches, so Folly answers as it does without list rules. ${attempts.join(' | ')}`);
+        return undefined;
+      }
+    }
+    if (!rule) return undefined;
+    const behavior = (scoped?.behavior ?? active?.behavior) as ResourceBehavior;
+    const ids = scoped?.ids ?? rule.return;
+    const mocked = await this.prism.request(operations, request);
+    if (!mocked.ok) return undefined; // Prism's error response: the plain path below sends it.
+    const { response } = mocked;
+    if (response.statusCode < 200 || response.statusCode >= 300) return serialize(response); // an invalid request: the documented error
+    const pointer = findListPointer(response.body, rule.items);
+    if (pointer === undefined) return problemFromTemplate(UNPROCESSABLE_ENTITY, `Folly finds no list in the response of ${label}. Set "items" in the list rule "${rule.name}".`);
+
+    const { items, missing } = this.store.list(behavior, operation, request, ids);
+    if (missing.length) this.log('warn', `${label}: list rule "${rule.name}" returns no resource for the ids ${missing.join(', ')}. They do not exist, or they are gone.`);
+    const used = new Set([...Object.keys(rule.when?.query ?? {}), ...Object.keys(rule.when?.body ?? {}).map((p) => p.split('/')[1] ?? ''), 'offset', 'limit']);
+    const ignored = [
+      ...Object.keys(request.url.query ?? {}).filter((q) => !used.has(q)).map((q) => `query "${q}"`),
+      ...(typeof request.body === 'object' && request.body !== null ? Object.keys(request.body).filter((k) => !used.has(k)).map((k) => `body "${k}"`) : []),
+    ];
+    if (ignored.length) this.log('warn', `${label}: list rule "${rule.name}" ignores ${ignored.join(', ')}. Folly does not filter or sort. It returns the resources that the rule names.`);
+
+    const body = fillList(response.body, pointer, items, request.url.query as Record<string, unknown> | undefined);
+    const built = { ...response, body };
+    const violations = validateResponse(operation, built);
+    if (violations.length) {
+      this.log('warn', `${label}: the list that Folly built does not match the spec of ${specName}`, violations);
+      return problemFromTemplate(VIOLATIONS, `The list that Folly built for ${label} does not match the spec. A seed or the spec has an error.`, {
+        validation: violations.map((v) => ({ location: v.path, code: v.code, message: v.message })),
+      });
+    }
+    this.log('info', `${label} -> ${response.statusCode} (list ${scoped ? `${scoped.instance.label} ` : ''}${rule.name}: ${items.length} resources)`);
+    return serialize(built);
+  }
+
+  /** The failure that a fault of a scenario slot makes for this request, or undefined. */
+  private async faultResponse(specName: string, operations: IHttpOperation[], operation: IHttpOperation, request: IHttpRequest, choice: CreateChoice | undefined, label: string): Promise<GatewayResponse | undefined> {
+    if (!this.instances || !this.store) return undefined;
+    const described = this.store.describe(specName, operation, request);
+    if (!described) return undefined;
+    const role = described.role === 'replace' ? 'update' : described.role;
+    const hit = this.instances.faultFor(role, described.collectionPath, described.id, choice, operation, request);
+    if (!hit) return undefined;
+    const status = hit.fault.status ?? (defaultFailureStatus(operation) as number);
+    this.log('info', `${label} -> ${status} (fault of ${hit.label})`);
+    const failure = await this.prism.request(operations, request, { ...defaultPrismConfig, mock: { dynamic: false, code: status } });
+    if (failure.ok && failure.response.statusCode === status) return serialize(failure.response);
+    // A request that is not valid for the spec gets Prism's error response, and a response that Prism cannot build gets a 422.
+    if (failure.ok) return serialize(failure.response);
+    return problemFromTemplate(UNPROCESSABLE_ENTITY, `The fault of ${hit.label} could not build the ${status} response.`);
+  }
+
+  /** The answer of a rule (a missing token, or a fixed response) before the scenarios see the request. */
   private async ruleResponse(specName: string, operations: IHttpOperation[], operation: IHttpOperation, request: IHttpRequest, label: string): Promise<GatewayResponse | undefined> {
     if (this.requireToken && !this.tokenOperations.has(operation)) {
       const authorization = Object.entries(request.headers ?? {}).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
@@ -228,15 +375,6 @@ export class Gateway {
       }
     }
     const key = opKey(operation.method, operation.path);
-    for (const active of this.faults.get(key) ?? []) {
-      if (active.fault.when && matchProblems(active.fault.when, request).length > 0) continue;
-      const n = ++active.seen - active.fault.skip;
-      if (n < 1 || (active.fault.times !== undefined && n > active.fault.times)) continue;
-      this.log('info', `${label} -> ${active.status} (fault ${active.fault.name})`);
-      const failure = await this.prism.request(operations, request, { ...defaultPrismConfig, mock: { dynamic: false, code: active.status } });
-      if (failure.ok && failure.response.statusCode === active.status) return serialize(failure.response);
-      return problemFromTemplate(UNPROCESSABLE_ENTITY, `The fault "${active.fault.name}" could not build the ${active.status} response.`);
-    }
     const fixed = this.fixed.get(key);
     if (fixed) {
       this.log('info', `${label} -> ${fixed.status} (fixed ${fixed.name})`);
@@ -297,12 +435,20 @@ export class Gateway {
     const ruled = operation ? await this.ruleResponse(route.spec.name, operations, operation, prismRequest, label) : undefined;
     if (ruled) return ruled;
 
+    // A create that a slot of a scenario takes: the new resource follows the lifecycle of that slot.
+    const slot: CreateChoice | undefined = operation ? this.instances?.chooseCreate(operation, prismRequest) : undefined;
+    const failed = operation ? await this.faultResponse(route.spec.name, operations, operation, prismRequest, slot, label) : undefined;
+    if (failed) return failed;
+
     const routed = operation ? await this.engine?.route(route.spec.name, operation, prismRequest) : undefined;
     if (routed?.response) {
       this.log('info', `${label} -> ${routed.response.status} (scenario ${routed.scenario})`);
       return routed.response;
     }
     // Otherwise no scenario uses the operation, or the scenario leaves the request (a tolerated read) to the plain path below.
+
+    const listed = operation ? await this.listResponse(route.spec.name, operations, operation, prismRequest, label) : undefined;
+    if (listed) return listed;
 
     let result = await this.prism.request(operations, prismRequest);
     // An operation can document more than one success status. A create must answer with the status that has the resource.
@@ -344,6 +490,7 @@ export class Gateway {
     const shaped = operation
       ? this.store?.shape(route.spec.name, operation, prismRequest, response, {
           scenario: false,
+          ...(slot ? { behavior: slot.slot.behavior } : {}),
           violations: (body) => validateResponse(operation, { ...response, body }).length,
         })
       : undefined;
@@ -357,6 +504,7 @@ export class Gateway {
     }
     if (shaped) {
       shaped.commit();
+      if (slot && 'createdId' in shaped && shaped.createdId !== undefined) this.instances?.bind(slot, shaped.createdId);
       response = { ...response, body: shaped.body, headers: { ...response.headers, ...absoluteLocation(shaped.headers, request.headers) } };
     }
     return serialize(response);

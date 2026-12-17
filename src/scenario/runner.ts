@@ -51,6 +51,8 @@ export interface MatchRule {
   body?: Record<string, unknown>;
   query?: Record<string, string | RegExp>;
   header?: Record<string, string | RegExp>;
+  /** Values of the path parameters of the operation. Only the rules of the configuration that name an operation (`faults`, `lists`) can use it. */
+  path?: Record<string, string | RegExp>;
 }
 
 /** One execution of a workflow: its position in the plan, and its loop counters. */
@@ -92,7 +94,7 @@ function header(request: IHttpRequest, name: string): string | undefined {
 }
 
 /** The problems of a request against a `match` rule. Empty when the request satisfies the rule. */
-export function matchProblems(m: MatchRule, request: IHttpRequest): string[] {
+export function matchProblems(m: MatchRule, request: IHttpRequest, operationPath?: string): string[] {
   const problems: string[] = [];
   const check = (where: string, expected: unknown, actual: unknown) => {
     if (expected instanceof RegExp) {
@@ -106,6 +108,10 @@ export function matchProblems(m: MatchRule, request: IHttpRequest): string[] {
   for (const [pointer, expected] of Object.entries(m.body ?? {})) check(`body ${pointer}`, expected, readPointer(request.body, pointer));
   for (const [name, expected] of Object.entries(m.query ?? {})) check(`query ${name}`, expected, request.url.query?.[name]);
   for (const [name, expected] of Object.entries(m.header ?? {})) check(`header ${name}`, expected, header(request, name));
+  if (m.path) {
+    const params = operationPath === undefined ? {} : extractPathParams(operationPath, request.url.path);
+    for (const [name, expected] of Object.entries(m.path)) check(`path ${name}`, expected, params[name]);
+  }
   return problems;
 }
 

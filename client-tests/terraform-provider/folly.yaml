@@ -2,7 +2,7 @@
 # The provider waits at least 30 seconds before it polls, so the loops are short.
 specs: ../../specs
 
-scenarios:
+flows:
   - name: auth
     flow: ../../flows/common/authenticate.arazzo.yaml
     workflow: authenticate

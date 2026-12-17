@@ -24,18 +24,23 @@ export interface FixedResponse {
   body: unknown;
 }
 
-/** Some requests to an operation fail with a status that the spec documents. */
-export interface Fault {
+/** A resource that exists when Folly starts. Its body must hold the id: the property that the URL of the resource uses. */
+export interface SeedItem {
+  /** The values of the path parameters of the collection, for a resource under a parent (for example `{ routeFilterId: ... }`). */
+  path: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+/** When a request looks like `when`, a list or search operation returns these resources of the entry. */
+export interface ListRule {
   name: string;
   operation: OperationRef;
-  /** A status that the operation documents. Default: the lowest documented 4xx other than 401 and 403, or else the lowest 5xx. */
-  status?: number;
-  /** Only the requests that satisfy this rule count. */
+  /** Only the requests that satisfy this rule use the list rule. Without it, the rule takes every request that no earlier rule took. */
   when?: MatchRule;
-  /** The first N requests that count do not fail. Default: 0. */
-  skip: number;
-  /** After that, this many requests fail. Default: every request fails. */
-  times?: number;
+  /** `all`: every resource of the entry (for a collection under a parent: of that parent). Or the ids of the resources to return. */
+  return: 'all' | string[];
+  /** JSON pointer to the list in the response body. Without it, Folly uses the body (if it is a list), or `/data`, or the first list property. */
+  items?: string;
 }
 
 export function documentedStatuses(op: IHttpOperation): number[] {

@@ -83,48 +83,6 @@ fixed:
   });
 });
 
-describe('faults', () => {
-  // The jobs spec asks for a bearer token, and a request without one gets Prism's 401 before any fault.
-  const create = async (s: Awaited<ReturnType<typeof start>>, name = 'x') =>
-    s.send({ method: 'POST', path: '/jobs', headers: { ...json, authorization: `Bearer ${await s.token()}` }, body: { name } });
-
-  it('fails every request with the lowest documented 4xx status, when nothing else is set', async () => {
-    const s = await start('faults:\n  - operation: POST /jobs\n');
-    expect((await create(s)).status).toBe(400);
-    expect((await create(s)).status).toBe(400);
-  });
-
-  it('lets the first requests succeed, fails some, and then succeeds again', async () => {
-    const s = await start('faults:\n  - operation: POST /jobs\n    skip: 1\n    times: 2\n');
-    const statuses = [];
-    for (let i = 0; i < 5; i++) statuses.push((await create(s)).status);
-    expect(statuses).toEqual([200, 400, 400, 200, 200]);
-  });
-
-  it('counts only the requests that satisfy "when"', async () => {
-    const s = await start("faults:\n  - operation: POST /jobs\n    when: { body: { /name: { regex: '^bad-' } } }\n    times: 1\n");
-    expect((await create(s, 'good')).status).toBe(200);
-    expect((await create(s, 'bad-1')).status).toBe(400);
-    expect((await create(s, 'bad-2')).status).toBe(200); // times: 1
-  });
-
-  it('fails with the status that is set', async () => {
-    const s = await start('faults:\n  - operation: PUT /profiles/{profileId}\n    status: 503\n    times: 1\n');
-    const id = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'p' } })).uuid as string;
-    const put = () => s.send({ method: 'PUT', path: `/profiles/${id}`, headers: json, body: { name: 'q' } });
-    expect((await put()).status).toBe(503);
-    expect((await put()).status).toBe(200); // a transient fault: the retry works
-  });
-
-  it.each([
-    ['a status that the operation does not document', 'faults:\n  - operation: POST /jobs\n    status: 500\n', /does not document the status 500/],
-    ['an operation that documents no failure status', 'faults:\n  - operation: GET /profiles/{profileId}\n', /documents no failure status/],
-    ['an operation that no spec has', 'faults:\n  - operation: POST /nothing\n', /no loaded spec has it/],
-  ])('refuses to start for %s', async (_label, config, message) => {
-    await expect(start(config)).rejects.toThrow(message);
-  });
-});
-
 describe('computed values', () => {
   const config = `
 resources:
@@ -201,7 +159,6 @@ describe('the configuration keys', () => {
   it.each([
     ['a token operation that is not a POST', 'tokens:\n  - operation: GET /token\n', /a token operation is a POST/],
     ['a fixed response without a body', 'fixed:\n  - operation: GET /a\n', /needs a "body"/],
-    ['a fault status below 400', 'faults:\n  - operation: GET /a\n    status: 200\n', /status code from 400 to 599/],
     ['a compute rule without a lookup or generate', 'resources:\n  - name: a\n    collection: POST /a\n    compute:\n      - each: /x\n', /needs "from" with "copy", "lookup" with "table", or "generate"/],
     ['requireToken that is not true or false', 'requireToken: yes please\n', /"requireToken" must be true or false/],
   ])('rejects %s', (_label, config, message) => {

@@ -3,9 +3,11 @@ import { dirname, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ScenarioError } from './errors.js';
 import { parseOperationRef, refText } from '../mock-rules.js';
-import type { Fault, FixedResponse, OperationRef } from '../mock-rules.js';
+import type { FixedResponse, ListRule, OperationRef, SeedItem } from '../mock-rules.js';
 import type { ComputeRule, ResourceBehavior, StateRule } from '../state/behavior.js';
 import type { LoopConfig, MatchRule } from './runner.js';
+import { loadScenarioFiles } from '../instances/files.js';
+import type { ScenarioDef } from '../instances/files.js';
 
 export interface ScenarioConfig {
   name: string;
@@ -33,13 +35,18 @@ export interface FollyConfig {
   specs?: string;
   /** Keep the resources that clients create (default: true). */
   stateful?: boolean;
-  scenarios: ScenarioConfig[];
+  /** Arazzo flows that Folly replays (the old kind of scenario). */
+  flows: ScenarioConfig[];
+  /** Files and directories of scenario files, relative to the configuration file, as absolute paths. */
+  scenarioPaths: string[];
+  /** The scenario files that `loadConfig` read from `scenarioPaths`. */
+  scenarioFiles: ScenarioDef[];
+  /** Settings that still work and that Folly will remove. Folly logs each one when it starts. */
+  deprecated: string[];
   /** Lifecycles for the resources of some collections. */
   resources: ResourceBehavior[];
   /** Operations that always answer with the same response. */
   fixed: FixedResponse[];
-  /** Requests that fail. */
-  faults: Fault[];
   /** The operations that issue tokens, for example `POST /oauth2/v1/token`. */
   tokens: OperationRef[];
   /** Every request except a token request needs a bearer token that Folly issued (default: false). */
@@ -70,14 +77,32 @@ export function parseConfig(text: string, file: string): FollyConfig {
   const unknownKeys = (where: string, o: Obj, allowed: string[]) => {
     for (const k of Object.keys(o)) if (!allowed.includes(k)) problems.push(`${where}: unknown key "${k}"`);
   };
-  unknownKeys('config', raw, ['specs', 'stateful', 'scenarios', 'resources', 'fixed', 'faults', 'tokens', 'requireToken']);
+  unknownKeys('config', raw, ['specs', 'stateful', 'flows', 'scenarios', 'resources', 'fixed', 'tokens', 'requireToken']);
   if (raw.stateful !== undefined && typeof raw.stateful !== 'boolean') problems.push('config: "stateful" must be true or false');
 
   const base = dirname(file);
   const scenarios: ScenarioConfig[] = [];
   const names = new Set<string>();
-  for (const [i, s] of (Array.isArray(raw.scenarios) ? raw.scenarios : []).entries()) {
-    const where = `scenarios[${i}]`;
+  // `scenarios` is a path (or a list of paths) of scenario files. A list of mappings is the old form of `flows`.
+  const deprecated: string[] = [];
+  const scenarioPaths: string[] = [];
+  let flowList: unknown[] = [];
+  let flowKey = 'flows';
+  if (raw.flows !== undefined && !Array.isArray(raw.flows)) problems.push('config: "flows" must be a list');
+  if (Array.isArray(raw.flows)) flowList = raw.flows;
+  const given = raw.scenarios;
+  if (typeof given === 'string') scenarioPaths.push(resolve(base, given));
+  else if (Array.isArray(given) && given.every((v) => typeof v === 'string')) scenarioPaths.push(...given.map((v) => resolve(base, v as string)));
+  else if (Array.isArray(given) && given.every((v) => isObj(v))) {
+    if (raw.flows !== undefined) problems.push('config: "scenarios" is the old name of "flows". Use "flows" only');
+    else {
+      flowList = given;
+      flowKey = 'scenarios';
+      deprecated.push('"scenarios" as a list of Arazzo flows is deprecated. Rename the key to "flows". "scenarios" is now the path of a directory of scenario files.');
+    }
+  } else if (given !== undefined) problems.push('config: "scenarios" must be a path (or a list of paths) of scenario files and directories');
+  for (const [i, s] of flowList.entries()) {
+    const where = `${flowKey}[${i}]`;
     if (!isObj(s)) {
       problems.push(`${where}: must be a mapping`);
       continue;
@@ -140,7 +165,6 @@ export function parseConfig(text: string, file: string): FollyConfig {
   if (typeof raw.specs !== 'undefined' && typeof raw.specs !== 'string') problems.push('config: "specs" must be a string');
   const resources = parseResources(raw.resources, problems);
   const fixed = parseFixed(raw.fixed, problems);
-  const faults = parseFaults(raw.faults, problems);
   const tokens = parseTokens(raw.tokens, problems);
   if (raw.requireToken !== undefined && typeof raw.requireToken !== 'boolean') problems.push('config: "requireToken" must be true or false');
   if (problems.length) throw new ScenarioError(`${file} is not a valid Folly configuration`, problems);
@@ -148,10 +172,12 @@ export function parseConfig(text: string, file: string): FollyConfig {
     file,
     ...(typeof raw.specs === 'string' ? { specs: resolve(base, raw.specs) } : {}),
     ...(typeof raw.stateful === 'boolean' ? { stateful: raw.stateful } : {}),
-    scenarios,
+    flows: scenarios,
+    scenarioPaths,
+    scenarioFiles: [],
+    deprecated,
     resources,
     fixed,
-    faults,
     tokens,
     ...(typeof raw.requireToken === 'boolean' ? { requireToken: raw.requireToken } : {}),
   };
@@ -165,7 +191,9 @@ export async function loadConfig(path: string): Promise<FollyConfig> {
   } catch {
     throw new ScenarioError(`Cannot read the configuration file ${file}`);
   }
-  return parseConfig(text, file);
+  const config = parseConfig(text, file);
+  config.scenarioFiles = await loadScenarioFiles(config.scenarioPaths);
+  return config;
 }
 
 /** A match value of the form `{ regex: <pattern> }` is a regular expression. Any other value is a plain value. */
@@ -185,7 +213,7 @@ function readRegex(where: string, value: unknown, problems: string[]): RegExp | 
 }
 
 /** The `resources` key: lifecycles for the resources of some collections. */
-function parseResources(raw: unknown, problems: string[]): ResourceBehavior[] {
+export function parseResources(raw: unknown, problems: string[]): ResourceBehavior[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
     problems.push('resources: must be a list');
@@ -199,13 +227,19 @@ function parseResources(raw: unknown, problems: string[]): ResourceBehavior[] {
       problems.push(`${where}: must be a mapping`);
       continue;
     }
-    for (const k of Object.keys(r)) if (!['name', 'collection', 'stateProperty', 'onCreate', 'lifecycle', 'gone', 'compute'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
+    for (const k of Object.keys(r)) if (!['name', 'collection', 'key', 'stateProperty', 'onCreate', 'lifecycle', 'gone', 'compute', 'seed', 'lists'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
     const name = typeof r.name === 'string' && r.name ? r.name : undefined;
     if (!name) problems.push(`${where}: needs a "name"`);
     else if (names.has(name)) problems.push(`${where}: the name "${name}" is used twice`);
     else names.add(name);
     const m = typeof r.collection === 'string' ? /^POST\s+(\/\S*)$/.exec(r.collection.trim()) : null;
-    if (!m) problems.push(`${where}: "collection" must look like "POST /path/of/the/collection"`);
+    const key = typeof r.key === 'string' && r.key ? r.key : undefined;
+    if (r.collection !== undefined && !m) problems.push(`${where}: "collection" must look like "POST /path/of/the/collection"`);
+    if (r.collection === undefined && r.key === undefined) problems.push(`${where}: needs "collection" (the POST operation that creates the resources), or "key" (the property that holds the id of each seed, for resources that no create operation makes)`);
+    if (r.collection !== undefined && r.key !== undefined) problems.push(`${where}: "key" is for an entry without "collection". With "collection", Folly finds the id property in the spec`);
+    if (r.key !== undefined && key === undefined) problems.push(`${where}: "key" must be a property name`);
+    const seed = parseSeed(`${where}.seed`, r.seed, problems, r.collection !== undefined);
+    const lists = parseLists(`${where}.lists`, r.lists, problems);
     if (r.stateProperty !== undefined && typeof r.stateProperty !== 'string') problems.push(`${where}: "stateProperty" must be a string`);
     if (r.onCreate !== undefined && !isObj(r.onCreate)) problems.push(`${where}: "onCreate" must be a mapping of values`);
     const compute = parseCompute(`${where}.compute`, r.compute, problems);
@@ -231,17 +265,32 @@ function parseResources(raw: unknown, problems: string[]): ResourceBehavior[] {
         else parsed[k] = v;
       }
       if (rule.after !== undefined) {
-        const reads = isObj(rule.after) ? rule.after.reads : undefined;
-        if (!isObj(rule.after) || typeof reads !== 'number' || !Number.isInteger(reads) || reads < 0) problems.push(`${rw}.after: must be { reads: <whole number of 0 or more> }`);
-        else parsed.after = { reads };
+        const after = rule.after;
+        const reads = isObj(after) ? after.reads : undefined;
+        const duration = isObj(after) ? after.duration : undefined;
+        if (!isObj(after) || Object.keys(after).length !== 1 || (reads === undefined) === (duration === undefined)) {
+          problems.push(`${rw}.after: must be { reads: <whole number of 0 or more> } or { duration: <time, for example 90s> }`);
+        } else if (reads !== undefined) {
+          if (typeof reads !== 'number' || !Number.isInteger(reads) || reads < 0) problems.push(`${rw}.after: "reads" must be a whole number of 0 or more`);
+          else parsed.after = { reads };
+        } else if (typeof duration !== 'string') problems.push(`${rw}.after: "duration" must be a string such as 90s`);
+        else {
+          try {
+            parsed.after = { durationMs: parseDuration(duration) };
+          } catch (e) {
+            problems.push(`${rw}.after: ${(e as Error).message}`);
+          }
+        }
         if (parsed.to === undefined) problems.push(`${rw}: "after" needs "to"`);
       } else if (parsed.to !== undefined) problems.push(`${rw}: "to" needs "after"`);
       lifecycle[state] = parsed;
     }
-    if (name && m) {
+    if (name && (m || key)) {
       out.push({
         name,
-        collection: m[1] as string,
+        ...(m ? { collection: m[1] as string } : { key: key as string }),
+        seed,
+        lists,
         stateProperty: typeof r.stateProperty === 'string' ? r.stateProperty : 'state',
         onCreate: isObj(r.onCreate) ? r.onCreate : {},
         lifecycle,
@@ -253,16 +302,82 @@ function parseResources(raw: unknown, problems: string[]): ResourceBehavior[] {
   return out;
 }
 
+/** The `seed` key of a `resources` entry: resources that exist when Folly starts. */
+function parseSeed(where: string, raw: unknown, problems: string[], hasCollection: boolean): SeedItem[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    problems.push(`${where}: must be a list`);
+    return [];
+  }
+  const out: SeedItem[] = [];
+  for (const [i, s] of raw.entries()) {
+    const w = `${where}[${i}]`;
+    if (!isObj(s)) {
+      problems.push(`${w}: must be a mapping with a "body"`);
+      continue;
+    }
+    for (const k of Object.keys(s)) if (!['path', 'body'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
+    if (!isObj(s.body)) {
+      problems.push(`${w}: needs a "body" (a mapping that has the id of the resource)`);
+      continue;
+    }
+    if (s.path !== undefined && !isObj(s.path)) problems.push(`${w}.path: must be a mapping of path parameters`);
+    if (s.path !== undefined && !hasCollection) problems.push(`${w}.path: only an entry with "collection" has parents`);
+    out.push({ path: isObj(s.path) ? Object.fromEntries(Object.entries(s.path).map(([k, v]) => [k, String(v)])) : {}, body: s.body });
+  }
+  return out;
+}
+
+/** The `lists` key of a `resources` entry: what a list or search operation returns. */
+export function parseLists(where: string, raw: unknown, problems: string[], inScenario = false): ListRule[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    problems.push(`${where}: must be a list`);
+    return [];
+  }
+  const out: ListRule[] = [];
+  for (const [i, l] of raw.entries()) {
+    const w = `${where}[${i}]`;
+    if (!isObj(l)) {
+      problems.push(`${w}: must be a mapping`);
+      continue;
+    }
+    for (const k of Object.keys(l)) if (!['name', 'operation', 'when', 'return', 'items'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
+    const operation = parseOperationRef(l.operation);
+    if (!operation) problems.push(`${w}: "operation" must look like "GET /path/of/the/list" or "POST /path/of/the/search"`);
+    else if (operation.method !== 'get' && operation.method !== 'post') problems.push(`${w}: a list operation is a GET or a POST`);
+    const when = parseMatch(`${w}.when`, l.when, problems, true);
+    const ret = l.return;
+    if (inScenario) {
+      if (!(Array.isArray(ret) && ret.length > 0 && ret.every((v) => typeof v === 'string' || typeof v === 'number'))) problems.push(`${w}: "return" must be a list of references to resources of the scenario (for example [$primary]) or of resource ids`);
+    } else if (ret !== 'all' && !(Array.isArray(ret) && ret.length > 0 && ret.every((v) => typeof v === 'string' || typeof v === 'number'))) {
+      problems.push(`${w}: "return" must be "all" or a list of resource ids`);
+    }
+    if (l.items !== undefined && !(typeof l.items === 'string' && (l.items === '' || l.items.startsWith('/')))) problems.push(`${w}: "items" must be a JSON pointer to the list in the response, for example "/data"`);
+    if (operation && (ret === 'all' || Array.isArray(ret))) {
+      out.push({
+        name: typeof l.name === 'string' ? l.name : refText(operation),
+        operation,
+        ...(when ? { when } : {}),
+        return: ret === 'all' ? 'all' : (ret as Array<string | number>).map(String),
+        ...(typeof l.items === 'string' ? { items: l.items } : {}),
+      });
+    }
+  }
+  return out;
+}
+
 /** A `match` rule: values of the body (JSON pointers), the query, and the headers. A value `{ regex: <pattern> }` is a regular expression. */
-function parseMatch(where: string, raw: unknown, problems: string[]): MatchRule | undefined {
+export function parseMatch(where: string, raw: unknown, problems: string[], allowPath = false): MatchRule | undefined {
   if (raw === undefined) return undefined;
   if (!isObj(raw)) {
     problems.push(`${where}: must be a mapping with "body", "query", or "header"`);
     return undefined;
   }
-  for (const k of Object.keys(raw)) if (!['body', 'query', 'header'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
+  const parts = allowPath ? (['body', 'query', 'header', 'path'] as const) : (['body', 'query', 'header'] as const);
+  for (const k of Object.keys(raw)) if (!(parts as readonly string[]).includes(k)) problems.push(allowPath || k !== 'path' ? `${where}: unknown key "${k}"` : `${where}: "path" is not allowed in the match rule of a scenario`);
   const match: MatchRule = {};
-  for (const part of ['body', 'query', 'header'] as const) {
+  for (const part of parts) {
     const value = raw[part];
     if (value === undefined) continue;
     if (!isObj(value) || Object.keys(value).length === 0) problems.push(`${where}.${part}: must be a mapping with at least one entry`);
@@ -275,7 +390,7 @@ function parseMatch(where: string, raw: unknown, problems: string[]): MatchRule 
       (match as Record<string, unknown>)[part] = Object.fromEntries(entries);
     }
   }
-  if (Object.keys(match).length === 0) problems.push(`${where}: needs "body", "query", or "header"`);
+  if (Object.keys(match).length === 0) problems.push(`${where}: needs ${allowPath ? '"body", "query", "header", or "path"' : '"body", "query", or "header"'}`);
   return match;
 }
 
@@ -351,41 +466,6 @@ function parseFixed(raw: unknown, problems: string[]): FixedResponse[] {
         status: typeof f.status === 'number' ? f.status : 200,
         headers: isObj(f.headers) ? Object.fromEntries(Object.entries(f.headers).map(([k, v]) => [k, String(v)])) : {},
         body: f.body,
-      });
-    }
-  }
-  return out;
-}
-
-function parseFaults(raw: unknown, problems: string[]): Fault[] {
-  if (raw === undefined) return [];
-  if (!Array.isArray(raw)) {
-    problems.push('faults: must be a list');
-    return [];
-  }
-  const out: Fault[] = [];
-  for (const [i, f] of raw.entries()) {
-    const where = `faults[${i}]`;
-    if (!isObj(f)) {
-      problems.push(`${where}: must be a mapping`);
-      continue;
-    }
-    for (const k of Object.keys(f)) if (!['name', 'operation', 'status', 'when', 'skip', 'times'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
-    const operation = parseOperationRef(f.operation);
-    if (!operation) problems.push(`${where}: "operation" must look like "PUT /path/of/the/operation"`);
-    const whole = (v: unknown, min: number) => typeof v === 'number' && Number.isInteger(v) && v >= min;
-    if (f.status !== undefined && !(whole(f.status, 400) && (f.status as number) <= 599)) problems.push(`${where}: "status" must be a status code from 400 to 599`);
-    if (f.skip !== undefined && !whole(f.skip, 0)) problems.push(`${where}: "skip" must be a whole number of 0 or more`);
-    if (f.times !== undefined && !whole(f.times, 1)) problems.push(`${where}: "times" must be a whole number of 1 or more`);
-    const when = parseMatch(`${where}.when`, f.when, problems);
-    if (operation) {
-      out.push({
-        name: typeof f.name === 'string' ? f.name : refText(operation),
-        operation,
-        ...(typeof f.status === 'number' ? { status: f.status } : {}),
-        ...(when ? { when } : {}),
-        skip: typeof f.skip === 'number' ? f.skip : 0,
-        ...(typeof f.times === 'number' ? { times: f.times } : {}),
       });
     }
   }

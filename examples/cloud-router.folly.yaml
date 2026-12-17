@@ -2,7 +2,7 @@
 # Start the server with:  folly serve --config examples/cloud-router.folly.yaml
 specs: ../specs
 
-scenarios:
+flows:
   # The client can ask for a token at any time. Folly issues a new token for each request.
   - name: auth
     flow: ../flows/common/authenticate.arazzo.yaml

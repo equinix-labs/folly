@@ -1,7 +1,7 @@
 # The create call succeeds. The patch call of the update fails with the 400 that the Fabric spec documents.
 specs: ../../specs
 
-scenarios:
+flows:
   - name: auth
     flow: ../../flows/common/authenticate.arazzo.yaml
     workflow: authenticate

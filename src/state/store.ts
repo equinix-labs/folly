@@ -13,7 +13,7 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 const clone = <T>(v: T): T => structuredClone(v);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-type Role = 'create' | 'read' | 'update' | 'replace' | 'delete';
+export type Role = 'create' | 'read' | 'update' | 'replace' | 'delete';
 
 /**
  * A kind of resource: a collection that a POST operation creates resources in, and the path of one
@@ -51,8 +51,8 @@ export interface ResourceKind {
 }
 
 export type ShapeResult =
-  /** The body to send, and headers to add. Call `commit` when Folly sends the response. */
-  | { body: unknown; commit: () => void; headers?: Record<string, string> }
+  /** The body to send, and headers to add. Call `commit` when Folly sends the response. For a create, `createdId` is the id of the new resource. */
+  | { body: unknown; commit: () => void; headers?: Record<string, string>; createdId?: string }
   /** No such resource. */
   | { notFound: true; errorCode?: string }
   /** The request cannot change the resource, for example a patch with a path that does not exist. */
@@ -64,6 +64,8 @@ export interface ShapeOptions {
    * resource that Folly does not know gets the body from the spec example.
    */
   scenario: boolean;
+  /** For a create: the lifecycle of the scenario slot that takes the new resource. It replaces the lifecycle of the collection. */
+  behavior?: ResourceBehavior;
   /** The number of schema violations in a response body. */
   violations: (body: unknown) => number;
 }
@@ -75,9 +77,23 @@ interface Resource {
   revision: number;
   /** For a resource with a lifecycle: the reads in the current state. */
   readsInState: number;
+  /** For a resource with a lifecycle: the time at which the resource entered its current state. */
+  since: number;
+  /** The lifecycle of the scenario slot that owns the resource. It replaces the lifecycle of the collection. */
+  behavior?: ResourceBehavior;
   /** For a resource with a lifecycle: the lifecycle has ended, and a read gets a 404. */
   gone: boolean;
+  /** The values of the path parameters of the collection that holds the resource (its parents). */
+  scope: Record<string, string>;
 }
+
+/** An entry with seeds and lists but no collection: the resources that exist because the configuration says so. */
+interface SeedOnly {
+  key: string;
+  items: Map<string, Obj>;
+}
+
+const pathParams = (template: string) => [...template.matchAll(/\{([^}]+)\}/g)].map((m) => m[1] as string);
 
 /** The ETag header of a response, when the spec documents one: the revision of the resource. */
 function etagHeader(response: IHttpResponse, resource: Resource, revision = resource.revision): Record<string, string> | undefined {
@@ -223,6 +239,7 @@ export class ResourceStore {
   private readonly byItem = new Map<string, ResourceKind>();
   private counter = 1000;
   private readonly behaviors = new Map<ResourceKind, ResourceBehavior>();
+  private readonly seedOnly = new Map<string, SeedOnly>();
   /**
    * Keep the kinds for which Folly finds the id property in a sample body of the create response.
    * A kind without an id property keeps no resources, so its operations return the spec example.
@@ -231,6 +248,7 @@ export class ResourceStore {
     kinds: ResourceKind[],
     sample: (kind: ResourceKind, role: 'create' | 'read', status?: number) => Promise<unknown>,
     log: (message: string) => void = () => {},
+    now: () => number = Date.now,
   ): Promise<ResourceStore> {
     const usable: ResourceKind[] = [];
     for (const kind of kinds) {
@@ -268,7 +286,7 @@ export class ResourceStore {
         ...(readBase ? { readBase } : {}),
       });
     }
-    return new ResourceStore(usable);
+    return new ResourceStore(usable, now);
   }
 
   /** The status of the create response that Folly changes, if the operation creates resources that Folly keeps. */
@@ -276,7 +294,7 @@ export class ResourceStore {
     return this.byCollection.get(key(spec, op.path, op.method))?.createStatus;
   }
 
-  private constructor(readonly kinds: ResourceKind[]) {
+  private constructor(readonly kinds: ResourceKind[], private readonly now: () => number) {
     for (const kind of kinds) {
       this.resources.set(kind, new Map());
       this.byCollection.set(key(kind.specName, kind.collectionPath, 'post'), kind);
@@ -316,6 +334,10 @@ export class ResourceStore {
   /** Give the resources of some collections a lifecycle. Throws when a collection is not one that Folly keeps resources for. */
   useBehaviors(behaviors: ResourceBehavior[]): void {
     for (const behavior of behaviors) {
+      if (behavior.collection === undefined) {
+        this.seedOnly.set(behavior.name, { key: behavior.key as string, items: new Map() });
+        continue;
+      }
       const kind = this.kinds.find((k) => k.collectionPath === behavior.collection);
       if (!kind) {
         const known = this.kinds.map((k) => k.collectionPath).join(', ');
@@ -331,6 +353,91 @@ export class ResourceStore {
     return found !== undefined && this.behaviors.has(found.kind);
   }
 
+  /**
+   * Put the seeds in the store. `validate` returns the problems of the body of a seed (the gateway checks it against the read response
+   * of the spec). Throws when a seed has no id, when two seeds have the same id, or when a seed does not match the spec.
+   */
+  seed(behaviors: ResourceBehavior[], validate: (kind: ResourceKind, body: Obj) => string[]): void {
+    for (const behavior of behaviors) {
+      const kind = behavior.collection === undefined ? undefined : this.kinds.find((k) => k.collectionPath === behavior.collection);
+      const seedOnly = this.seedOnly.get(behavior.name);
+      const idProperty = kind ? (kind.idProperty as string) : seedOnly?.key;
+      if (idProperty === undefined) continue;
+      const parents = kind ? pathParams(kind.collectionPath) : [];
+      for (const [i, item] of behavior.seed.entries()) {
+        const where = `resources: "${behavior.name}" seed ${i + 1}`;
+        const id = item.body[idProperty];
+        if ((typeof id !== 'string' && typeof id !== 'number') || id === '') {
+          throw new ScenarioError(`${where} has no "${idProperty}". A seed must give ${kind ? `the property that the URL of the resource uses (${kind.itemPath})` : 'its key'}.`);
+        }
+        const given = Object.keys(item.path).sort().join(', ');
+        if (given !== [...parents].sort().join(', ')) {
+          throw new ScenarioError(`${where} must give the path parameters of its parents: ${parents.length ? parents.join(', ') : 'none'}. It gives: ${given || 'none'}`);
+        }
+        if (kind) {
+          const problems = validate(kind, item.body);
+          if (problems.length) throw new ScenarioError(`${where} (${String(id)}) does not match the spec:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+          const store = this.resources.get(kind) as Map<string, Resource>;
+          if (store.has(String(id))) throw new ScenarioError(`${where}: the id ${String(id)} is used twice`);
+          store.set(String(id), { body: clone(item.body), deleted: false, revision: 1, readsInState: 0, since: this.now(), gone: false, scope: { ...item.path } });
+        } else {
+          const items = (seedOnly as SeedOnly).items;
+          if (items.has(String(id))) throw new ScenarioError(`${where}: the id ${String(id)} is used twice`);
+          items.set(String(id), clone(item.body));
+        }
+      }
+    }
+  }
+
+  /**
+   * The resources that a list rule returns. `ids` is `all`, or the ids to return (an id that does not exist, or that is gone, goes to `missing`).
+   * For `all` in a collection under a parent, only the resources of the parent in the request path.
+   */
+  list(behavior: ResourceBehavior, op: IHttpOperation, request: IHttpRequest, ids: 'all' | string[]): { items: Obj[]; missing: string[] } {
+    const items: Obj[] = [];
+    const missing: string[] = [];
+    const seedOnly = this.seedOnly.get(behavior.name);
+    if (seedOnly) {
+      for (const id of ids === 'all' ? [...seedOnly.items.keys()] : ids) {
+        const body = seedOnly.items.get(id);
+        if (body) items.push(clone(body));
+        else missing.push(id);
+      }
+      return { items, missing };
+    }
+    const kind = this.kinds.find((k) => k.collectionPath === behavior.collection);
+    const store = kind ? this.resources.get(kind) : undefined;
+    if (!kind || !store) return { items, missing: ids === 'all' ? [] : ids };
+    const requested = extractPathParams(op.path, request.url.path);
+    const parents = pathParams(kind.collectionPath).filter((p) => p in requested);
+    const visible = (resource: Resource): Obj | undefined => {
+      if (resource.gone || (resource.deleted && !kind.deleteState)) return undefined;
+      const body = clone(resource.body);
+      const lifecycle = resource.behavior ?? this.behaviors.get(kind);
+      if (lifecycle && lifecycle.stateProperty in body) {
+        const view = advance(lifecycle, { state: body[lifecycle.stateProperty], reads: resource.readsInState, gone: false, since: resource.since }, this.now());
+        if (view.gone) return undefined;
+        body[lifecycle.stateProperty] = view.state;
+      }
+      return body;
+    };
+    if (ids === 'all') {
+      for (const resource of store.values()) {
+        if (parents.some((p) => resource.scope[p] !== requested[p])) continue;
+        const body = visible(resource);
+        if (body) items.push(body);
+      }
+      return { items, missing };
+    }
+    for (const id of ids) {
+      const resource = store.get(id);
+      const body = resource ? visible(resource) : undefined;
+      if (body) items.push(body);
+      else missing.push(id);
+    }
+    return { items, missing };
+  }
+
   /** The create request names a parent (the collection is under the item path of another kind), and the parent does not exist or is gone. */
   private parentMissing(kind: ResourceKind, request: IHttpRequest): boolean {
     const parentItem = kind.collectionPath.slice(0, kind.collectionPath.lastIndexOf('/'));
@@ -339,6 +446,27 @@ export class ResourceStore {
     const id = extractPathParams(kind.collectionPath, request.url.path)[parent.idParam];
     const found = id === undefined ? undefined : this.resources.get(parent)?.get(id);
     return !found || found.gone;
+  }
+
+  /** What a request does to a resource that Folly keeps: the collection, the role, and the id (absent for a create). */
+  describe(spec: string, op: IHttpOperation, request: IHttpRequest): { collectionPath: string; role: Role; id?: string } | undefined {
+    const found = this.roleOf(spec, op);
+    if (!found) return undefined;
+    if (found.role === 'create') return { collectionPath: found.kind.collectionPath, role: 'create' };
+    const id = extractPathParams(op.path, request.url.path)[found.kind.idParam];
+    return { collectionPath: found.kind.collectionPath, role: found.role, ...(id !== undefined ? { id } : {}) };
+  }
+
+  /** Does Folly keep resources for this collection (the path of a `POST` operation)? */
+  keeps(collectionPath: string): boolean {
+    return this.kinds.some((k) => k.collectionPath === collectionPath);
+  }
+
+  /** The stored body of a resource, or undefined when it does not exist or is gone. */
+  peek(collectionPath: string, id: string): Obj | undefined {
+    const kind = this.kinds.find((k) => k.collectionPath === collectionPath);
+    const resource = kind ? this.resources.get(kind)?.get(id) : undefined;
+    return resource && !resource.gone ? clone(resource.body) : undefined;
   }
 
   /** The number of resources of each kind that Folly keeps now. */
@@ -359,7 +487,7 @@ export class ResourceStore {
 
     if (role === 'create') {
       if (!isObj(response.body) || response.statusCode !== kind.createStatus) return undefined;
-      const behavior = options.scenario ? undefined : this.behaviors.get(kind);
+      const behavior = options.scenario ? undefined : (options.behavior ?? this.behaviors.get(kind));
       if (behavior && this.parentMissing(kind, request)) return { notFound: true };
       const idProperty = kind.idProperty as string;
       const createBase = clone(response.body);
@@ -402,20 +530,36 @@ export class ResourceStore {
       }
       // The id of the new resource is in the Location header too (some clients read only that).
       const location = `${request.url.path.replace(/\/+$/, '')}/${id}`;
-      return { body: clone(reply), headers: { location }, commit: () => void store.set(String(id), { body: resource, deleted: false, revision: 1, readsInState: 0, gone: false }) };
+      const owner = options.behavior;
+      return {
+        body: clone(reply),
+        headers: { location },
+        createdId: String(id),
+        commit: () =>
+          void store.set(String(id), {
+            body: resource,
+            deleted: false,
+            revision: 1,
+            readsInState: 0,
+            since: this.now(),
+            gone: false,
+            scope: extractPathParams(kind.collectionPath, request.url.path),
+            ...(owner ? { behavior: owner } : {}),
+          }),
+      };
     }
 
     const id = extractPathParams(op.path, request.url.path)[kind.idParam];
     const resource = id === undefined ? undefined : store.get(id);
     // A deleted resource is gone, except when the spec has a deleted state: then a read returns the resource with that state.
     const gone = (resource?.deleted && !options.scenario && (!kind.deleteState || role !== 'read')) || resource?.gone;
-    const behavior = options.scenario ? undefined : this.behaviors.get(kind);
+    const behavior = options.scenario ? undefined : (resource?.behavior ?? this.behaviors.get(kind));
     if (!resource || gone) {
       if (options.scenario) return undefined;
       return { notFound: true, ...(resource?.gone && behavior?.gone?.errorCode ? { errorCode: behavior.gone.errorCode } : {}) };
     }
     // The state after the reads that are due. A read, a delete, and a change all see this state.
-    const view = behavior ? advance(behavior, { state: resource.body[behavior.stateProperty], reads: resource.readsInState, gone: false }) : undefined;
+    const view = behavior ? advance(behavior, { state: resource.body[behavior.stateProperty], reads: resource.readsInState, gone: false, since: resource.since }, this.now()) : undefined;
     if (behavior && view?.gone) {
       resource.gone = true;
       return { notFound: true, ...(behavior.gone?.errorCode ? { errorCode: behavior.gone.errorCode } : {}) };
@@ -432,6 +576,7 @@ export class ResourceStore {
         commit: () => {
           resource.body[prop] = view.state;
           resource.readsInState = view.reads + 1;
+          resource.since = view.since;
         },
       };
     }
@@ -444,6 +589,7 @@ export class ResourceStore {
         body: response.body,
         commit: () => {
           resource.readsInState = 0;
+          resource.since = this.now();
           if (next === GONE) resource.gone = true;
           else resource.body[prop] = next;
         },
@@ -483,6 +629,7 @@ export class ResourceStore {
         resource.body = next;
         resource.revision++;
         resource.readsInState = behavior && view && target?.onUpdate !== undefined ? 0 : (view?.reads ?? resource.readsInState);
+        if (behavior && view) resource.since = target?.onUpdate !== undefined ? this.now() : view.since;
       },
     };
   }

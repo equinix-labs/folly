@@ -1,0 +1,186 @@
+import { describe, expect, it } from 'vitest';
+import { Gateway } from '../src/gateway.js';
+import type { GatewayRequest, GatewayResponse } from '../src/gateway.js';
+import { parseConfig } from '../src/scenario/config.js';
+
+const specs = [{ name: 'lists', path: 'test/fixtures/lists.yaml' }];
+const FILE = `${process.cwd()}/test/fixtures/config/lists.yaml`;
+const json = { 'content-type': 'application/json' };
+const G1 = '11111111-1111-4111-8111-111111111111';
+const G2 = '22222222-2222-4222-8222-222222222222';
+const P1 = '33333333-3333-4333-8333-333333333333';
+
+async function start(config: string) {
+  const logs: Array<{ level: string; message: string }> = [];
+  const gateway = await Gateway.create(specs, (level, message) => logs.push({ level, message }), { config: parseConfig(config, FILE) });
+  const send = (r: GatewayRequest) => gateway.handle(r);
+  const body = (r: GatewayResponse) => (r.body ? JSON.parse(r.body) : undefined);
+  return { send, body, logs };
+}
+
+const gadgets = `
+resources:
+  - name: gadget
+    collection: POST /gadgets
+    seed:
+      - body: { uuid: ${G1}, name: first, state: ACTIVE }
+      - body: { uuid: ${G2}, name: second, state: ACTIVE }
+    lists:
+      - operation: GET /gadgets
+        return: all
+`;
+
+describe('seeds', () => {
+  it('puts the resources in the store, so a read, a list, and a delete use them', async () => {
+    const s = await start(gadgets);
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G1}` }))).toEqual({ uuid: G1, name: 'first', state: 'ACTIVE' });
+    const list = s.body(await s.send({ method: 'GET', path: '/gadgets' }));
+    expect(list.data.map((g: { uuid: string }) => g.uuid)).toEqual([G1, G2]);
+    expect(list.pagination.total).toBe(2);
+    expect((await s.send({ method: 'DELETE', path: `/gadgets/${G1}` })).status).toBe(200);
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G1}` })).state).toBe('DELETED');
+  });
+
+  it('shows a resource that a client creates in the list, after the seeds', async () => {
+    const s = await start(gadgets);
+    const created = s.body(await s.send({ method: 'POST', path: '/gadgets', headers: json, body: { name: 'third' } }));
+    const list = s.body(await s.send({ method: 'GET', path: '/gadgets' }));
+    expect(list.data.map((g: { uuid: string }) => g.uuid)).toEqual([G1, G2, created.uuid]);
+  });
+
+  it.each([
+    ['a seed with no id', gadgets.replace(`uuid: ${G1}, `, ''), /seed 1 has no "uuid"/],
+    ['two seeds with the same id', gadgets.replace(G2, G1), /the id .* is used twice/],
+    ['a seed that does not match the spec', gadgets.replace('state: ACTIVE }\n      - body', 'state: NOPE }\n      - body'), /does not match the spec/],
+    ['a seed with a path parameter for a collection with no parent', gadgets.replace(`- body: { uuid: ${G1}`, `- path: { gadgetId: x }\n        body: { uuid: ${G1}`), /path parameters of its parents/],
+  ])('refuses to start for %s', async (_label, config, message) => {
+    await expect(start(config)).rejects.toThrow(message);
+  });
+});
+
+describe('list rules', () => {
+  it('honors offset and limit, and sets the total', async () => {
+    const s = await start(gadgets);
+    const page = s.body(await s.send({ method: 'GET', path: '/gadgets', query: { offset: '1', limit: '1' } }));
+    expect(page.data.map((g: { uuid: string }) => g.uuid)).toEqual([G2]);
+    expect(page.pagination).toEqual({ offset: 1, limit: 1, total: 2 });
+  });
+
+  it('returns the named resources when the request matches', async () => {
+    const s = await start(`${gadgets}
+      - operation: POST /gadgets/search
+        when: { body: { /filter/name: second } }
+        return: [${G2}]
+      - operation: POST /gadgets/search
+        return: all
+`);
+    const hit = s.body(await s.send({ method: 'POST', path: '/gadgets/search', headers: json, body: { filter: { name: 'second' } } }));
+    expect(hit.data.map((g: { uuid: string }) => g.uuid)).toEqual([G2]);
+    const rest = s.body(await s.send({ method: 'POST', path: '/gadgets/search', headers: json, body: {} }));
+    expect(rest.data).toHaveLength(2);
+  });
+
+  it('answers as it does without list rules when no rule matches, and logs the reason', async () => {
+    const s = await start(`${gadgets}
+      - operation: POST /gadgets/search
+        when: { body: { /filter/name: second } }
+        return: all
+`);
+    const res = await s.send({ method: 'POST', path: '/gadgets/search', headers: json, body: { filter: { name: 'other' } } });
+    expect(res.status).toBe(200);
+    expect(s.body(res).data[0].name).toBe('example'); // the example of the spec
+    expect(s.logs.some((l) => l.level === 'warn' && /no list rule matches/.test(l.message) && /body \/filter\/name/.test(l.message))).toBe(true);
+  });
+
+  it('logs a warning for a filter that it ignores', async () => {
+    const s = await start(gadgets);
+    await s.send({ method: 'GET', path: '/gadgets', query: { name: 'first' } });
+    expect(s.logs.some((l) => l.level === 'warn' && /ignores query "name"/.test(l.message))).toBe(true);
+  });
+
+  it('leaves out a resource that is gone, and logs an id that does not exist', async () => {
+    const s = await start(`${gadgets}
+      - operation: POST /gadgets/search
+        return: [${G1}, 99999999-9999-4999-8999-999999999999]
+`);
+    const res = s.body(await s.send({ method: 'POST', path: '/gadgets/search', headers: json, body: {} }));
+    expect(res.data).toHaveLength(1);
+    expect(s.logs.some((l) => l.level === 'warn' && /99999999/.test(l.message))).toBe(true);
+  });
+
+  it('lists only the children of the parent in the path', async () => {
+    const s = await start(`
+resources:
+  - name: gadget
+    collection: POST /gadgets
+    seed:
+      - body: { uuid: ${G1}, name: first, state: ACTIVE }
+      - body: { uuid: ${G2}, name: second, state: ACTIVE }
+  - name: part
+    collection: POST /gadgets/{gadgetId}/parts
+    seed:
+      - path: { gadgetId: ${G1} }
+        body: { uuid: ${P1}, label: one }
+    lists:
+      - operation: GET /gadgets/{gadgetId}/parts
+        return: all
+`);
+    const created = s.body(await s.send({ method: 'POST', path: `/gadgets/${G2}/parts`, headers: json, body: { label: 'two' } }));
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G1}/parts` })).map((p: { uuid: string }) => p.uuid)).toEqual([P1]);
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G2}/parts` })).map((p: { uuid: string }) => p.uuid)).toEqual([created.uuid]);
+  });
+
+  it('refuses to start when a rule names an operation with no list, or a path parameter that does not exist', async () => {
+    await expect(start(`resources:\n  - name: g\n    collection: POST /gadgets\n    lists:\n      - operation: GET /gadgets/{gadgetId}\n        return: all\n`)).rejects.toThrow(/finds no list/);
+    await expect(start(`resources:\n  - name: g\n    collection: POST /gadgets\n    lists:\n      - operation: GET /gadgets\n        when: { path: { nope: x } }\n        return: all\n`)).rejects.toThrow(/no such path parameter/);
+  });
+});
+
+describe('an entry with a key and no collection', () => {
+  const accounts = `
+resources:
+  - name: account
+    key: accountId
+    seed:
+      - body: { accountId: A-1, name: one, regions: [SV, DC] }
+      - body: { accountId: A-2, name: two, regions: [DC] }
+    lists:
+      - operation: GET /accounts/{region}
+        when: { path: { region: SV } }
+        return: [A-1]
+      - operation: GET /accounts/{region}
+        when: { path: { region: { regex: '^D' } } }
+        return: all
+`;
+
+  it('returns the seeds that the rule selects by the path parameter', async () => {
+    const s = await start(accounts);
+    expect(s.body(await s.send({ method: 'GET', path: '/accounts/SV' })).data.map((a: { accountId: string }) => a.accountId)).toEqual(['A-1']);
+    expect(s.body(await s.send({ method: 'GET', path: '/accounts/DC' })).data).toHaveLength(2);
+    const other = s.body(await s.send({ method: 'GET', path: '/accounts/AM' }));
+    expect(other.data[0].accountId).toBe('A-0'); // no rule for AM: the example of the spec
+  });
+
+  it('refuses to start for a seed that has no key', async () => {
+    await expect(start(accounts.replace('accountId: A-1, ', ''))).rejects.toThrow(/seed 1 has no "accountId"/);
+  });
+
+  it('answers 500 with the violations when a seed does not match the list schema', async () => {
+    const s = await start(accounts.replace('name: one, ', ''));
+    const res = await s.send({ method: 'GET', path: '/accounts/SV' });
+    expect(res.status).toBe(500);
+  });
+});
+
+describe('"fixed" is deprecated', () => {
+  it('logs a warning', async () => {
+    const s = await start(`fixed:\n  - operation: GET /accounts/{region}\n    body: { data: [] }\n`);
+    expect(s.logs.some((l) => l.level === 'warn' && /"fixed" is deprecated/.test(l.message))).toBe(true);
+  });
+});
+
+describe('"path" in a match rule', () => {
+  it('is not allowed in the match rule of a flow', () => {
+    expect(() => parseConfig('flows:\n  - name: a\n    flow: f.yaml\n    workflow: w\n    match: { path: { id: x } }\n', FILE)).toThrow(/"path" is not allowed/);
+  });
+});

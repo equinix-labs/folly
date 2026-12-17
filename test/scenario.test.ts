@@ -264,8 +264,8 @@ describe('parseConfig', () => {
 
   it('reads durations and counts', () => {
     const c = parseConfig(scenario('    loops:\n      w.s1: { iterations: 3 }\n      w.s2: { duration: 2m }\n'), file);
-    expect(c.scenarios[0]?.loops).toEqual({ 'w.s1': { iterations: 3 }, 'w.s2': { durationMs: 120_000 } });
-    expect(c.scenarios[0]?.flow).toBe('/tmp/config/f.yaml');
+    expect(c.flows[0]?.loops).toEqual({ 'w.s1': { iterations: 3 }, 'w.s2': { durationMs: 120_000 } });
+    expect(c.flows[0]?.flow).toBe('/tmp/config/f.yaml');
   });
 
   it.each([
@@ -283,7 +283,7 @@ describe('parseConfig', () => {
 
   it('reads a failure outcome', () => {
     const c = parseConfig(scenario('    outcome: failure\n    failAt: w.s\n    failWith: 409\n'), file);
-    expect(c.scenarios[0]).toMatchObject({ outcome: 'failure', failAt: 'w.s', failWith: 409 });
+    expect(c.flows[0]).toMatchObject({ outcome: 'failure', failAt: 'w.s', failWith: 409 });
   });
 
   it('parses durations', () => {

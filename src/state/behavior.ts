@@ -1,12 +1,16 @@
 import { UNKNOWN, readPointer, writePointer } from '../scenario/expressions.js';
+import type { ListRule, SeedItem } from '../mock-rules.js';
 
 /** The word for the end of a lifecycle: the resource is gone, and a read gets a 404. */
 export const GONE = 'gone';
 
 /** What happens to a resource while it is in one state. */
 export interface StateRule {
-  /** Move to `to` after clients read the resource this many times in this state. Reads in this state, not reads in all. */
-  after?: { reads: number };
+  /**
+   * Move to `to` after clients read the resource `reads` times in this state (reads in this state, not reads in all),
+   * or after the resource has been in this state for `durationMs`. A rule has one of the two.
+   */
+  after?: { reads?: number; durationMs?: number };
   to?: string;
   /** The state after a delete. Without it, the delete works as the store does for a resource without a lifecycle. */
   onDelete?: string;
@@ -20,8 +24,14 @@ export interface StateRule {
  */
 export interface ResourceBehavior {
   name: string;
-  /** The path of the collection that a POST fills, for example `/fabric/v4/routeAggregations`. */
-  collection: string;
+  /** The path of the collection that a POST fills, for example `/fabric/v4/routeAggregations`. Absent for an entry that has only seeds and lists. */
+  collection?: string;
+  /** For an entry without `collection`: the property of each seed that holds its id. */
+  key?: string;
+  /** Resources that exist when Folly starts. */
+  seed: SeedItem[];
+  /** What the list and search operations return. */
+  lists: ListRule[];
   stateProperty: string;
   /** Values that a new resource gets, in the create response and in the stored resource. */
   onCreate: Record<string, unknown>;
@@ -32,21 +42,31 @@ export interface ResourceBehavior {
   gone?: { errorCode?: string };
 }
 
-/** The state of a resource after the reads that are due, and the count of reads in that state. Pure: it changes nothing. */
+/**
+ * The state of a resource after the reads and the time that are due, the count of reads in that state, and the time at which it
+ * entered that state (`since`, in the clock of `now`). Pure: it changes nothing.
+ */
 export function advance(
   behavior: ResourceBehavior,
-  current: { state: unknown; reads: number; gone: boolean },
-): { state: unknown; reads: number; gone: boolean } {
+  current: { state: unknown; reads: number; gone: boolean; since?: number },
+  now = 0,
+): { state: unknown; reads: number; gone: boolean; since: number } {
   let { state, reads, gone } = current;
+  let since = current.since ?? now;
   // A lifecycle that has a cycle of `after` rules with 0 reads would never end: stop after a fixed number of moves.
   for (let moves = 0; !gone && moves < 32; moves++) {
     const rule = typeof state === 'string' ? behavior.lifecycle[state] : undefined;
-    if (!rule?.after || rule.to === undefined || reads < rule.after.reads) break;
+    if (!rule?.after || rule.to === undefined) break;
+    const byReads = rule.after.reads !== undefined && reads >= rule.after.reads;
+    const byTime = rule.after.durationMs !== undefined && now - since >= rule.after.durationMs;
+    if (!byReads && !byTime) break;
+    // A move by time happens at the exact time that the duration ends, so a chain of timed states does not depend on when a client reads.
+    since = byTime ? since + (rule.after.durationMs as number) : now;
     if (rule.to === GONE) gone = true;
     else state = rule.to;
     reads = 0;
   }
-  return { state, reads, gone };
+  return { state, reads, gone, since };
 }
 
 /**

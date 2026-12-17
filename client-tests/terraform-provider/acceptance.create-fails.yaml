@@ -1,7 +1,7 @@
 # The create call fails with the 400 that the Fabric spec documents. The acceptance test must fail with that error.
 specs: ../../specs
 
-scenarios:
+flows:
   - name: auth
     flow: ../../flows/common/authenticate.arazzo.yaml
     workflow: authenticate
