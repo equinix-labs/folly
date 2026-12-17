@@ -1,0 +1,7 @@
+# The create call fails with the 400 that the Fabric spec documents.
+name: cloud-router-create-fails
+resources:
+  router:
+    collection: POST /fabric/v4/routers
+    faults:
+      - on: create

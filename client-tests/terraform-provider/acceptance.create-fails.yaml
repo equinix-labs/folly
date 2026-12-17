@@ -1,14 +1,8 @@
 # The create call fails with the 400 that the Fabric spec documents. The acceptance test must fail with that error.
 specs: ../../specs
 
-flows:
-  - name: auth
-    flow: ../../flows/common/authenticate.arazzo.yaml
-    workflow: authenticate
+tokens:
+  - operation: POST /oauth2/v1/token
+requireToken: true
 
-  - name: cloud-router
-    flow: ../../flows/fabric-cloud-router.arazzo.yaml
-    workflow: terraformAcceptanceCycle
-    auth: auth
-    outcome: failure
-    failAt: provisionCloudRouter.createRouter
+scenarios: ./scenarios/cloud-router-create-fails.yaml

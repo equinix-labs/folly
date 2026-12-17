@@ -1,0 +1,13 @@
+# The create call succeeds. The patch call of the update fails with the 400 that the Fabric spec documents.
+name: cloud-router-update-fails
+resources:
+  router:
+    collection: POST /fabric/v4/routers
+    onCreate: { state: PROVISIONING }
+    lifecycle:
+      PROVISIONING:   { after: { reads: 1 }, to: PROVISIONED }
+      PROVISIONED:    { onUpdate: REPROVISIONING, onDelete: DEPROVISIONING }
+      REPROVISIONING: { after: { reads: 1 }, to: PROVISIONED }
+      DEPROVISIONING: { after: { reads: 1 }, to: DEPROVISIONED }
+    faults:
+      - on: update
