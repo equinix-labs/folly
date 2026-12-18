@@ -142,6 +142,32 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Part' }
               example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example }
+  /gadgets/{gadgetId}/notes:
+    parameters:
+      - { name: gadgetId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: createNote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, properties: { comments: { type: string } } }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Note' }
+              example: { uuid: 5a1b2c3d-1111-4222-8333-444455556666, comments: example }
+    get:
+      operationId: listNotes
+      responses:
+        '200':
+          description: The notes
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Note' } } } }
+              example: { data: [{ uuid: 5a1b2c3d-1111-4222-8333-444455556666, comments: example }] }
   /accounts/{region}:
     get:
       operationId: listAccounts
@@ -158,6 +184,11 @@ paths:
                 pagination: { offset: 0, limit: 20, total: 1 }
 components:
   schemas:
+    Note:
+      type: object
+      properties:
+        uuid: { type: string, format: uuid }
+        comments: { type: string }
     Gadget:
       type: object
       properties:

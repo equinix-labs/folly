@@ -14,7 +14,7 @@ import type { ResourceBehavior } from './state/behavior.js';
 import { Instances } from './instances/instances.js';
 import type { SlotFault } from './instances/files.js';
 import type { CreateChoice } from './instances/instances.js';
-import { ResourceStore, discoverKinds, schemaProperties } from './state/store.js';
+import { ResourceStore, collectionOnlyKind, discoverKinds, schemaProperties } from './state/store.js';
 import type { JsonSchema } from './state/store.js';
 
 export type { GatewayResponse, LogFn };
@@ -146,6 +146,17 @@ export class Gateway {
     const gateway = new Gateway(routes, operationsByName, log);
     if (options.stateful !== false) {
       const kinds = [...operationsByName].flatMap(([name, ops]) => discoverKinds(name, ops));
+      // A "resources" entry with "collection" and "key" names a collection that has no path for one resource (for example notes).
+      for (const entry of options.config?.resources ?? []) {
+        if (entry.collection === undefined || entry.key === undefined) continue;
+        const where = `resources: "${entry.name}"`;
+        if (kinds.some((k) => k.collectionPath === entry.collection)) {
+          throw new Error(`${where} has "key", and the spec has a path for one resource of ${entry.collection}. Remove "key": Folly finds the id property in the spec`);
+        }
+        const found = [...operationsByName].map(([name, ops]) => collectionOnlyKind(name, ops, entry.collection as string, entry.key as string)).find((k) => k !== undefined);
+        if (!found) throw new Error(`${where} names the collection ${entry.collection}, and no loaded spec has a POST operation for it`);
+        kinds.push(found);
+      }
       // A sample of the create response, without validation of the request, shows which property holds the id.
       gateway.store = await ResourceStore.create(
         kinds,
@@ -153,7 +164,7 @@ export class Gateway {
           const operations = operationsByName.get(kind.specName) ?? [];
           const op = role === 'create' ? kind.createOp : operations.find((o) => o.path === kind.itemPath && o.method === 'get');
           if (!op) return undefined;
-          const path = (role === 'create' ? kind.collectionPath : kind.itemPath).replace(/\{[^}]+\}/g, 'x');
+          const path = (role === 'create' ? kind.collectionPath : (kind.itemPath as string)).replace(/\{[^}]+\}/g, 'x');
           const sample = await gateway.prism.request(
             operations,
             { method: role === 'create' ? 'post' : 'get', url: { path }, headers: {} },

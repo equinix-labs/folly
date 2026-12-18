@@ -184,3 +184,64 @@ describe('"path" in a match rule', () => {
     expect(() => parseConfig('flows:\n  - name: a\n    flow: f.yaml\n    workflow: w\n    match: { path: { id: x } }\n', FILE)).toThrow(/"path" is not allowed/);
   });
 });
+
+describe('a collection with no path for one resource (collection with key)', () => {
+  const N1 = '44444444-4444-4444-8444-444444444444';
+  const notes = `
+resources:
+  - name: gadget
+    collection: POST /gadgets
+    seed:
+      - body: { uuid: ${G1}, name: first, state: ACTIVE }
+      - body: { uuid: ${G2}, name: second, state: ACTIVE }
+  - name: note
+    collection: POST /gadgets/{gadgetId}/notes
+    key: uuid
+    seed:
+      - path: { gadgetId: ${G1} }
+        body: { uuid: ${N1}, comments: seeded }
+    lists:
+      - operation: GET /gadgets/{gadgetId}/notes
+        return: all
+`;
+
+  it('echoes the request in the create response, with a new id, and lists the note under its parent', async () => {
+    const s = await start(notes);
+    const created = await s.send({ method: 'POST', path: `/gadgets/${G1}/notes`, headers: json, body: { comments: 'note created by tests' } });
+    expect(created.status).toBe(201);
+    const note = s.body(created);
+    expect(note.comments).toBe('note created by tests');
+    expect(note.uuid).toMatch(/^[0-9a-f-]{36}$/);
+    expect(note.uuid).not.toBe('5a1b2c3d-1111-4222-8333-444455556666');
+    expect(created.headers?.location).toBeUndefined();
+    const list = s.body(await s.send({ method: 'GET', path: `/gadgets/${G1}/notes` }));
+    expect(list.data.map((n: { uuid: string }) => n.uuid)).toEqual([N1, note.uuid]);
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G2}/notes` })).data).toEqual([]);
+  });
+
+  it('answers 404 for a create under a parent that does not exist', async () => {
+    const s = await start(notes);
+    const r = await s.send({ method: 'POST', path: '/gadgets/99999999-9999-4999-8999-999999999999/notes', headers: json, body: { comments: 'x' } });
+    expect(r.status).toBe(404);
+  });
+
+  it('refuses a lifecycle, and refuses key when the spec has a path for one resource', async () => {
+    expect(() => parseConfig(`${notes}\n    lifecycle:\n      A: { after: { reads: 1 }, to: B }\n`, FILE)).toThrow(/do not work with "key" and "collection"/);
+    await expect(
+      start(`
+resources:
+  - name: gadget
+    collection: POST /gadgets
+    key: uuid
+`),
+    ).rejects.toThrow(/the spec has a path for one resource of \/gadgets/);
+    await expect(
+      start(`
+resources:
+  - name: x
+    collection: POST /nothing
+    key: uuid
+`),
+    ).rejects.toThrow(/no loaded spec has a POST operation/);
+  });
+});

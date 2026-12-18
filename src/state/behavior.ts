@@ -26,7 +26,10 @@ export interface ResourceBehavior {
   name: string;
   /** The path of the collection that a POST fills, for example `/fabric/v4/routeAggregations`. Absent for an entry that has only seeds and lists. */
   collection?: string;
-  /** For an entry without `collection`: the property of each seed that holds its id. */
+  /**
+   * The property that holds the id. For an entry without `collection`: the property of each seed that holds its id.
+   * For an entry with `collection`: the collection has no item path in the spec (for example notes), and Folly keeps its resources by this property.
+   */
   key?: string;
   /** Resources that exist when Folly starts. */
   seed: SeedItem[];

@@ -236,7 +236,6 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
     const key = typeof r.key === 'string' && r.key ? r.key : undefined;
     if (r.collection !== undefined && !m) problems.push(`${where}: "collection" must look like "POST /path/of/the/collection"`);
     if (r.collection === undefined && r.key === undefined) problems.push(`${where}: needs "collection" (the POST operation that creates the resources), or "key" (the property that holds the id of each seed, for resources that no create operation makes)`);
-    if (r.collection !== undefined && r.key !== undefined) problems.push(`${where}: "key" is for an entry without "collection". With "collection", Folly finds the id property in the spec`);
     if (r.key !== undefined && key === undefined) problems.push(`${where}: "key" must be a property name`);
     const seed = parseSeed(`${where}.seed`, r.seed, problems, r.collection !== undefined);
     const lists = parseLists(`${where}.lists`, r.lists, problems);
@@ -285,10 +284,14 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
       } else if (parsed.to !== undefined) problems.push(`${rw}: "to" needs "after"`);
       lifecycle[state] = parsed;
     }
+    if (m && key && (Object.keys(lifecycle).length > 0 || gone)) {
+      problems.push(`${where}: "lifecycle" and "gone" do not work with "key" and "collection": the spec has no operation that reads, changes, or deletes one resource of this collection`);
+    }
     if (name && (m || key)) {
       out.push({
         name,
-        ...(m ? { collection: m[1] as string } : { key: key as string }),
+        ...(m ? { collection: m[1] as string } : {}),
+        ...(key ? { key } : {}),
         seed,
         lists,
         stateProperty: typeof r.stateProperty === 'string' ? r.stateProperty : 'state',

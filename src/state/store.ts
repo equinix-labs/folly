@@ -23,9 +23,12 @@ export interface ResourceKind {
   specName: string;
   /** The collection path, for example `/fabric/v4/routers`. */
   collectionPath: string;
-  /** The path of one resource, for example `/fabric/v4/routers/{routerId}`. */
-  itemPath: string;
-  /** The path parameter that holds the id, for example `routerId`. */
+  /**
+   * The path of one resource, for example `/fabric/v4/routers/{routerId}`. Absent for a collection that the spec gives no path for one
+   * resource (for example notes): Folly keeps such resources, but a client can only create them and list them.
+   */
+  itemPath?: string;
+  /** The path parameter that holds the id, for example `routerId`. For a collection with no item path: the property that holds the id. */
   idParam: string;
   /** The format of the id, from the schema of the path parameter. */
   idFormat: 'uuid' | 'integer' | 'string';
@@ -171,6 +174,20 @@ export function discoverKinds(specName: string, operations: IHttpOperation[]): R
   return kinds;
 }
 
+/**
+ * The kind of a collection that has a POST operation, and no path for one resource. The configuration names it
+ * (`collection` with `key`), because Folly cannot tell such a collection from an operation like a search.
+ * Returns undefined when `operations` has no POST for the path. Throws when the POST has no JSON success response.
+ */
+export function collectionOnlyKind(specName: string, operations: IHttpOperation[], collectionPath: string, key: string): ResourceKind | undefined {
+  const create = operations.find((o) => o.method === 'post' && o.path === collectionPath);
+  if (!create) return undefined;
+  if (!create.responses.some((r) => /^2/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json')))) {
+    throw new Error(`POST ${collectionPath} has no JSON success response, so Folly cannot build the resource that it creates`);
+  }
+  return { specName, collectionPath, idParam: key, idFormat: 'string', createOp: create, idProperty: key };
+}
+
 /** Replace `from` with `to` in every string of a JSON value. */
 function rewrite(value: unknown, from: string, to: string): unknown {
   if (typeof value === 'string') return value.split(from).join(to);
@@ -223,6 +240,14 @@ function randomLike(example: string): string {
     .join('');
 }
 
+/** The success statuses of the create operation that have a JSON body, lowest first. */
+function createStatuses(kind: ResourceKind): number[] {
+  return kind.createOp.responses
+    .filter((r) => /^2\d\d$/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json')))
+    .map((r) => Number(r.code))
+    .sort((x, y) => x - y);
+}
+
 /** Find the property that holds the id in the body of a create response. */
 function idPropertyOf(kind: ResourceKind, body: Obj): string | undefined {
   const link = ['href', 'self', 'url'].map((k) => body[k]).find((v) => typeof v === 'string') as string | undefined;
@@ -252,15 +277,24 @@ export class ResourceStore {
   ): Promise<ResourceStore> {
     const usable: ResourceKind[] = [];
     for (const kind of kinds) {
+      if (kind.itemPath === undefined) {
+        // A collection with no item path: the configuration names the id property, and the create response is the only sample.
+        const status = createStatuses(kind)[0];
+        const body = status === undefined ? undefined : await sample(kind, 'create', status);
+        if (status === undefined) {
+          log(`${kind.collectionPath}: the create operation has no JSON success status, so Folly keeps no resources for this path`);
+          continue;
+        }
+        const key = kind.idProperty as string;
+        usable.push({ ...kind, createStatus: status, ...(isObj(body) && key in body ? { createIdProperty: key } : {}) });
+        continue;
+      }
       // The read response is the representation of a resource. The create response can be much smaller.
       const read = await sample(kind, 'read');
       const readBase = isObj(read) ? read : undefined;
       const readIdProperty = readBase ? idPropertyOf(kind, readBase) : undefined;
 
-      const statuses = kind.createOp.responses
-        .filter((r) => /^2\d\d$/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json')))
-        .map((r) => Number(r.code))
-        .sort((x, y) => x - y);
+      const statuses = createStatuses(kind);
       let createIdProperty: string | undefined;
       let createStatus: number | undefined;
       for (const status of statuses) {
@@ -298,7 +332,7 @@ export class ResourceStore {
     for (const kind of kinds) {
       this.resources.set(kind, new Map());
       this.byCollection.set(key(kind.specName, kind.collectionPath, 'post'), kind);
-      this.byItem.set(key(kind.specName, kind.itemPath), kind);
+      if (kind.itemPath !== undefined) this.byItem.set(key(kind.specName, kind.itemPath), kind);
     }
   }
 
@@ -368,7 +402,7 @@ export class ResourceStore {
         const where = `resources: "${behavior.name}" seed ${i + 1}`;
         const id = item.body[idProperty];
         if ((typeof id !== 'string' && typeof id !== 'number') || id === '') {
-          throw new ScenarioError(`${where} has no "${idProperty}". A seed must give ${kind ? `the property that the URL of the resource uses (${kind.itemPath})` : 'its key'}.`);
+          throw new ScenarioError(`${where} has no "${idProperty}". A seed must give ${kind ? kind.itemPath ? `the property that the URL of the resource uses (${kind.itemPath})` : `its id (${idProperty})` : 'its key'}.`);
         }
         const given = Object.keys(item.path).sort().join(', ');
         if (given !== [...parents].sort().join(', ')) {
@@ -494,7 +528,7 @@ export class ResourceStore {
       const readBase = kind.readBase ? clone(kind.readBase) : undefined;
       const oldReadId = readBase?.[idProperty] ?? createBase[idProperty];
       const oldCreateId = kind.createIdProperty ? createBase[kind.createIdProperty] : undefined;
-      if (oldReadId === undefined && oldCreateId === undefined) return undefined;
+      if (oldReadId === undefined && oldCreateId === undefined && kind.itemPath !== undefined) return undefined;
       const id = this.newId(kind, oldReadId ?? oldCreateId);
 
       const renew = (value: Obj): Obj => {
@@ -533,7 +567,7 @@ export class ResourceStore {
       const owner = options.behavior;
       return {
         body: clone(reply),
-        headers: { location },
+        ...(kind.itemPath !== undefined ? { headers: { location } } : {}),
         createdId: String(id),
         commit: () =>
           void store.set(String(id), {

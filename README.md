@@ -206,6 +206,19 @@ resources:
 
 - **Seeds.** A seed goes straight into the store. No create operation runs. Every seed must give the id: the property that the URL of the resource uses (for an entry with `collection`, Folly finds it in the spec), or `key` for an entry with no `collection`. Folly refuses to start when a seed has no id, when two seeds have the same id, or when a seed does not match the read response of the spec. A seed gets the same behavior as a created resource: reads, `ETag`, changes, deletes, and the state machine of its entry. A seed under a parent gives `path: { <parent parameter>: <value> }` next to `body`.
 - **`collection` or `key`.** An entry has `collection` (a `POST` operation that Folly keeps resources for) or `key` (seeds and lists only, for resources that no create operation makes, such as the accounts of a metro).
+- **`collection` with `key`.** Some collections have a `POST` and a `GET` list, but the spec has no path for one resource (for example the notes of a LOA). Folly cannot find such a collection by itself, because it cannot tell it from an operation like a search. Name it with both keys:
+
+  ```yaml
+  resources:
+    - name: loa-note
+      collection: POST /fabric/v4/loas/{loaId}/notes
+      key: uuid                      # the property that holds the id
+      lists:
+        - operation: GET /fabric/v4/loas/{loaId}/notes
+          return: all
+  ```
+
+  A create then returns the request values with a new id (a `uuid` in `key`), the same as for other resources, and the new resource shows in the list of its parent. A client cannot read, change, or delete one resource, because the spec has no operation for it. The create response has no `Location` header. `lifecycle` and `gone` are not allowed. Folly refuses to start when the spec has a path for one resource of the collection (remove `key`), or when no spec has the `POST`.
 - **List rules.** `operation` is a `GET` or a `POST` (a search). `return` is `all` or a list of ids. For a collection under a parent, `all` returns the resources of the parent in the path. A resource that is gone is left out. A resource in a deleted state stays in. An id that does not exist gets a `warn` in the log.
 - **`when`.** A `match` rule (`body`, `query`, `header`, and `path`). The first rule that the request satisfies answers. A rule with no `when` takes every request that no earlier rule took. When no rule matches, the request goes the plain way (the store and the spec example, as without list rules). Folly logs a `warn` that names the reason for each rule.
 - **The response.** Folly asks Prism for the example response, puts the resources in its list (the body, or `/data`, or the first list property, or the JSON pointer in `items`), and honors `offset` and `limit` of the query. It sets `pagination.total` to the real number of resources. It then checks the response against the spec. A seed that does not fit gets Prism's `VIOLATIONS` response (500).
