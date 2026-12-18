@@ -139,7 +139,7 @@ paths:
         '200':
           description: The part
           content:
-            application/json:
+            application/json; charset=UTF-8:
               schema: { $ref: '#/components/schemas/Part' }
               example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example }
   /gadgets/{gadgetId}/notes:
@@ -168,6 +168,34 @@ paths:
             application/json:
               schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Note' } } } }
               example: { data: [{ uuid: 5a1b2c3d-1111-4222-8333-444455556666, comments: example }] }
+  /regions/{regionCode}:
+    get:
+      operationId: getRegion
+      parameters:
+        - { name: regionCode, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The region
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Region' }
+              example: { code: XX, name: example }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { type: array, items: { type: object, properties: { errorCode: { type: string } } } }
+              example: [{ errorCode: EQ-404 }]
+  /regions:
+    get:
+      operationId: listRegions
+      responses:
+        '200':
+          description: The regions
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Region' } } } }
+              example: { data: [{ code: XX, name: example }] }
   /accounts/{region}:
     get:
       operationId: listAccounts
@@ -184,6 +212,11 @@ paths:
                 pagination: { offset: 0, limit: 20, total: 1 }
 components:
   schemas:
+    Region:
+      type: object
+      properties:
+        code: { type: string }
+        name: { type: string }
     Note:
       type: object
       properties:

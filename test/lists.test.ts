@@ -245,3 +245,70 @@ resources:
     ).rejects.toThrow(/no loaded spec has a POST operation/);
   });
 });
+
+describe('a seed that the spec reads with a media type that has a charset', () => {
+  it('accepts a seed for a read response of application/json; charset=UTF-8', async () => {
+    const s = await start(`
+resources:
+  - name: gadget
+    collection: POST /gadgets
+    seed:
+      - body: { uuid: ${G1}, name: first, state: ACTIVE }
+  - name: part
+    collection: POST /gadgets/{gadgetId}/parts
+    seed:
+      - path: { gadgetId: ${G1} }
+        body: { uuid: ${P1}, label: one }
+`);
+    const r = await s.send({ method: 'GET', path: `/gadgets/${G1}/parts/${P1}` });
+    expect(r.status).toBe(200);
+    expect(s.body(r)).toEqual({ uuid: P1, label: 'one' });
+  });
+});
+
+describe('item: seeds of a resource that the spec reads and no operation creates', () => {
+  const regions = `
+resources:
+  - name: region
+    item: /regions/{regionCode}
+    key: code
+    seed:
+      - body: { code: SV, name: Silicon Valley }
+      - body: { code: DC, name: Washington }
+    lists:
+      - operation: GET /regions
+        return: all
+`;
+
+  it('reads a seed by its id, and lists the seeds', async () => {
+    const s = await start(regions);
+    expect(s.body(await s.send({ method: 'GET', path: '/regions/SV' }))).toEqual({ code: 'SV', name: 'Silicon Valley' });
+    expect(s.body(await s.send({ method: 'GET', path: '/regions' })).data.map((r: { code: string }) => r.code)).toEqual(['SV', 'DC']);
+  });
+
+  it('answers with the documented 404 for a code that is not seeded', async () => {
+    const s = await start(regions);
+    const r = await s.send({ method: 'GET', path: '/regions/ZZ' });
+    expect(r.status).toBe(404);
+    expect(s.body(r)).toEqual([{ errorCode: 'EQ-404' }]);
+  });
+
+  it('works for a resource that a POST also creates, with the same entry', async () => {
+    const s = await start(`
+resources:
+  - name: gadget
+    item: /gadgets/{gadgetId}
+    seed:
+      - body: { uuid: ${G1}, name: seeded, state: ACTIVE }
+`);
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G1}` })).name).toBe('seeded');
+  });
+
+  it('refuses to start when the entry does not fit the spec', async () => {
+    await expect(start(regions.replace('name: Silicon Valley', 'name: 5'))).rejects.toThrow(/seed 1 \(SV\) does not match the spec/);
+    await expect(start(regions.replace('item: /regions/{regionCode}', 'item: /nowhere/{x}'))).rejects.toThrow(/no loaded spec has a GET operation for it/);
+    await expect(start(regions.replace('    key: code\n', ''))).rejects.toThrow(/Add "key"/);
+    expect(() => parseConfig(`resources:\n  - name: g\n    item: /regions\n`, FILE)).toThrow(/"item" must be the path of one resource/);
+    expect(() => parseConfig(`resources:\n  - name: g\n    item: /regions/{regionCode}\n    collection: POST /gadgets\n`, FILE)).toThrow(/has "item" and "collection"/);
+  });
+});

@@ -227,7 +227,7 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
       problems.push(`${where}: must be a mapping`);
       continue;
     }
-    for (const k of Object.keys(r)) if (!['name', 'collection', 'key', 'stateProperty', 'onCreate', 'lifecycle', 'gone', 'compute', 'seed', 'lists'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
+    for (const k of Object.keys(r)) if (!['name', 'collection', 'item', 'key', 'stateProperty', 'onCreate', 'lifecycle', 'gone', 'compute', 'seed', 'lists'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
     const name = typeof r.name === 'string' && r.name ? r.name : undefined;
     if (!name) problems.push(`${where}: needs a "name"`);
     else if (names.has(name)) problems.push(`${where}: the name "${name}" is used twice`);
@@ -235,9 +235,12 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
     const m = typeof r.collection === 'string' ? /^POST\s+(\/\S*)$/.exec(r.collection.trim()) : null;
     const key = typeof r.key === 'string' && r.key ? r.key : undefined;
     if (r.collection !== undefined && !m) problems.push(`${where}: "collection" must look like "POST /path/of/the/collection"`);
-    if (r.collection === undefined && r.key === undefined) problems.push(`${where}: needs "collection" (the POST operation that creates the resources), or "key" (the property that holds the id of each seed, for resources that no create operation makes)`);
+    const itemMatch = typeof r.item === 'string' ? /^(\/\S*\/\{[^/{}]+\})$/.exec(r.item.trim()) : null;
+    if (r.item !== undefined && !itemMatch) problems.push(`${where}: "item" must be the path of one resource, with the id as its last segment, for example "/fabric/v4/metros/{metroCode}"`);
+    if (r.item !== undefined && r.collection !== undefined) problems.push(`${where}: has "item" and "collection". Use "item" for a resource that the spec reads, and "collection" for a resource that a POST creates`);
+    if (r.collection === undefined && r.item === undefined && r.key === undefined) problems.push(`${where}: needs "item" (the path of one resource), "collection" (the POST operation that creates the resources), or "key" (the property that holds the id of each seed, for a list that has no resource path)`);
     if (r.key !== undefined && key === undefined) problems.push(`${where}: "key" must be a property name`);
-    const seed = parseSeed(`${where}.seed`, r.seed, problems, r.collection !== undefined);
+    const seed = parseSeed(`${where}.seed`, r.seed, problems, r.collection !== undefined || r.item !== undefined);
     const lists = parseLists(`${where}.lists`, r.lists, problems);
     if (r.stateProperty !== undefined && typeof r.stateProperty !== 'string') problems.push(`${where}: "stateProperty" must be a string`);
     if (r.onCreate !== undefined && !isObj(r.onCreate)) problems.push(`${where}: "onCreate" must be a mapping of values`);
@@ -287,11 +290,12 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
     if (m && key && (Object.keys(lifecycle).length > 0 || gone)) {
       problems.push(`${where}: "lifecycle" and "gone" do not work with "key" and "collection": the spec has no operation that reads, changes, or deletes one resource of this collection`);
     }
-    if (name && (m || key)) {
+    if (name && (m || key || itemMatch)) {
       out.push({
         name,
         ...(m ? { collection: m[1] as string } : {}),
         ...(key ? { key } : {}),
+        ...(itemMatch ? { item: itemMatch[1] as string } : {}),
         seed,
         lists,
         stateProperty: typeof r.stateProperty === 'string' ? r.stateProperty : 'state',
@@ -325,7 +329,7 @@ function parseSeed(where: string, raw: unknown, problems: string[], hasCollectio
       continue;
     }
     if (s.path !== undefined && !isObj(s.path)) problems.push(`${w}.path: must be a mapping of path parameters`);
-    if (s.path !== undefined && !hasCollection) problems.push(`${w}.path: only an entry with "collection" has parents`);
+    if (s.path !== undefined && !hasCollection) problems.push(`${w}.path: only an entry with "collection" or "item" has parents`);
     out.push({ path: isObj(s.path) ? Object.fromEntries(Object.entries(s.path).map(([k, v]) => [k, String(v)])) : {}, body: s.body });
   }
   return out;

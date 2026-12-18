@@ -32,8 +32,8 @@ export interface ResourceKind {
   idParam: string;
   /** The format of the id, from the schema of the path parameter. */
   idFormat: 'uuid' | 'integer' | 'string';
-  /** The `POST` operation that creates a resource. */
-  createOp: IHttpOperation;
+  /** The `POST` operation that creates a resource. Absent for a resource that only seeds fill (for example a metro). */
+  createOp?: IHttpOperation;
   /** The property of the resource that holds the id. Folly finds it in a sample of the read response (or else the create response). */
   idProperty?: string;
   /** The property of the create response that holds the id. Some APIs send the id only in the `Location` header. */
@@ -188,6 +188,27 @@ export function collectionOnlyKind(specName: string, operations: IHttpOperation[
   return { specName, collectionPath, idParam: key, idFormat: 'string', createOp: create, idProperty: key };
 }
 
+/**
+ * The kind of a resource that the spec reads and no `POST` creates (for example a metro). The configuration names its item path.
+ * The collection path is the item path without its last segment. Returns undefined when `operations` has no `GET` for the path.
+ * `key` is the id property, when the configuration gives it.
+ */
+export function itemKind(specName: string, operations: IHttpOperation[], itemPath: string, key?: string): ResourceKind | undefined {
+  if (!operations.some((o) => o.method === 'get' && o.path === itemPath)) return undefined;
+  const cut = itemPath.lastIndexOf('/');
+  const idParam = itemPath.slice(cut + 2, -1);
+  const deleteState = deleteStateOf(operations, itemPath);
+  return {
+    specName,
+    collectionPath: itemPath.slice(0, cut),
+    itemPath,
+    idParam,
+    idFormat: paramFormat(operations, itemPath, idParam),
+    ...(key !== undefined ? { idProperty: key } : {}),
+    ...(deleteState ? { deleteState } : {}),
+  };
+}
+
 /** Replace `from` with `to` in every string of a JSON value. */
 function rewrite(value: unknown, from: string, to: string): unknown {
   if (typeof value === 'string') return value.split(from).join(to);
@@ -242,7 +263,7 @@ function randomLike(example: string): string {
 
 /** The success statuses of the create operation that have a JSON body, lowest first. */
 function createStatuses(kind: ResourceKind): number[] {
-  return kind.createOp.responses
+  return (kind.createOp?.responses ?? [])
     .filter((r) => /^2\d\d$/.test(r.code) && r.contents?.some((c) => c.mediaType.includes('json')))
     .map((r) => Number(r.code))
     .sort((x, y) => x - y);
@@ -292,7 +313,7 @@ export class ResourceStore {
       // The read response is the representation of a resource. The create response can be much smaller.
       const read = await sample(kind, 'read');
       const readBase = isObj(read) ? read : undefined;
-      const readIdProperty = readBase ? idPropertyOf(kind, readBase) : undefined;
+      const readIdProperty = kind.idProperty ?? (readBase ? idPropertyOf(kind, readBase) : undefined);
 
       const statuses = createStatuses(kind);
       let createIdProperty: string | undefined;
@@ -331,7 +352,7 @@ export class ResourceStore {
   private constructor(readonly kinds: ResourceKind[], private readonly now: () => number) {
     for (const kind of kinds) {
       this.resources.set(kind, new Map());
-      this.byCollection.set(key(kind.specName, kind.collectionPath, 'post'), kind);
+      if (kind.createOp) this.byCollection.set(key(kind.specName, kind.collectionPath, 'post'), kind);
       if (kind.itemPath !== undefined) this.byItem.set(key(kind.specName, kind.itemPath), kind);
     }
   }

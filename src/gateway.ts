@@ -14,7 +14,8 @@ import type { ResourceBehavior } from './state/behavior.js';
 import { Instances } from './instances/instances.js';
 import type { SlotFault } from './instances/files.js';
 import type { CreateChoice } from './instances/instances.js';
-import { ResourceStore, collectionOnlyKind, discoverKinds, schemaProperties } from './state/store.js';
+import { extractPathParams } from './path.js';
+import { ResourceStore, type ResourceKind, collectionOnlyKind, discoverKinds, itemKind, schemaProperties } from './state/store.js';
 import type { JsonSchema } from './state/store.js';
 
 export type { GatewayResponse, LogFn };
@@ -99,6 +100,17 @@ interface ActiveLists {
   rules: ListRule[];
 }
 
+/**
+ * The problems of a body against the success response of a read operation. The check sends the media type that the spec declares
+ * (for example "application/json; charset=UTF-8"), because it compares the media types.
+ */
+function readProblems(read: IHttpOperation, body: unknown): string[] {
+  const success = read.responses.find((r) => /^2\d\d$/.test(r.code));
+  if (!success) return [];
+  const mediaType = success.contents?.find((c) => c.mediaType.includes('json'))?.mediaType ?? 'application/json';
+  return validateResponse(read, { statusCode: Number(success.code), headers: { 'content-type': mediaType }, body }).map((v) => `${(v.path ?? []).join('/') || 'body'}: ${v.message}`);
+}
+
 export class Gateway {
   private readonly prism = createPrism();
 
@@ -146,9 +158,26 @@ export class Gateway {
     const gateway = new Gateway(routes, operationsByName, log);
     if (options.stateful !== false) {
       const kinds = [...operationsByName].flatMap(([name, ops]) => discoverKinds(name, ops));
+      // A "resources" entry with "item" names a resource that the spec reads. A POST may or may not create it.
+      for (const entry of options.config?.resources ?? []) {
+        if (entry.item === undefined) continue;
+        const where = `resources: "${entry.name}"`;
+        const at = kinds.findIndex((k) => k.itemPath === entry.item);
+        if (at >= 0) {
+          if (entry.key !== undefined) kinds[at] = { ...(kinds[at] as ResourceKind), idProperty: entry.key };
+        } else {
+          const found = [...operationsByName].map(([name, ops]) => itemKind(name, ops, entry.item as string, entry.key)).find((k) => k !== undefined);
+          if (!found) throw new Error(`${where} names the item path ${entry.item}, and no loaded spec has a GET operation for it`);
+          if (kinds.some((k) => k.collectionPath === found.collectionPath)) {
+            throw new Error(`${where}: ${found.collectionPath} is already a collection that Folly keeps resources for, with another item path`);
+          }
+          kinds.push(found);
+        }
+        entry.collection = (kinds.find((k) => k.itemPath === entry.item) as ResourceKind).collectionPath;
+      }
       // A "resources" entry with "collection" and "key" names a collection that has no path for one resource (for example notes).
       for (const entry of options.config?.resources ?? []) {
-        if (entry.collection === undefined || entry.key === undefined) continue;
+        if (entry.item !== undefined || entry.collection === undefined || entry.key === undefined) continue;
         const where = `resources: "${entry.name}"`;
         if (kinds.some((k) => k.collectionPath === entry.collection)) {
           throw new Error(`${where} has "key", and the spec has a path for one resource of ${entry.collection}. Remove "key": Folly finds the id property in the spec`);
@@ -157,7 +186,7 @@ export class Gateway {
         if (!found) throw new Error(`${where} names the collection ${entry.collection}, and no loaded spec has a POST operation for it`);
         kinds.push(found);
       }
-      // A sample of the create response, without validation of the request, shows which property holds the id.
+      // A sample of the response, without validation of the request, shows which property holds the id.
       gateway.store = await ResourceStore.create(
         kinds,
         async (kind, role, status) => {
@@ -175,6 +204,11 @@ export class Gateway {
         (message) => log('info', message),
         options.now,
       );
+      for (const entry of options.config?.resources ?? []) {
+        if (entry.item !== undefined && !gateway.store.keeps(entry.collection as string)) {
+          throw new Error(`resources: "${entry.name}" names the item path ${entry.item}, and Folly cannot find the property that holds the id in the read response. Add "key" with the name of that property`);
+        }
+      }
     }
     gateway.useRules(options.config, operationsByName);
     if (options.config?.resources.length) {
@@ -182,9 +216,7 @@ export class Gateway {
       gateway.store.useBehaviors(options.config.resources);
       gateway.store.seed(options.config.resources, (kind, body) => {
         const read = (operationsByName.get(kind.specName) ?? []).find((o) => o.path === kind.itemPath && o.method === 'get');
-        const status = read?.responses.map((r) => r.code).find((c) => /^2\d\d$/.test(c));
-        if (!read || !status) return [];
-        return validateResponse(read, { statusCode: Number(status), headers: { 'content-type': 'application/json' }, body }).map((v) => `${(v.path ?? []).join('/') || 'body'}: ${v.message}`);
+        return read ? readProblems(read, body) : [];
       });
       await gateway.useLists(options.config.resources, operationsByName);
     }
@@ -196,6 +228,9 @@ export class Gateway {
           if (!gateway.store.keeps(slot.behavior.collection as string)) {
             const known = gateway.store.kinds.map((k) => k.collectionPath).join(', ');
             throw new Error(`scenario "${scenario.name}" slot "${slot.name}" names the collection ${slot.behavior.collection}, and Folly keeps no resources for it. It keeps: ${known}`);
+          }
+          if (!gateway.store.kinds.find((k) => k.collectionPath === slot.behavior.collection)?.createOp) {
+            throw new Error(`scenario "${scenario.name}" slot "${slot.name}" names the collection ${slot.behavior.collection}, and the spec has no POST operation that creates its resources`);
           }
         }
         for (const slot of scenario.slots) {
@@ -266,7 +301,7 @@ export class Gateway {
   private operationsForRole(collectionPath: string, role: SlotFault['on'], operationsByName: Map<string, IHttpOperation[]>): IHttpOperation[] {
     const kind = this.store?.kinds.find((k) => k.collectionPath === collectionPath);
     if (!kind) return [];
-    if (role === 'create') return [kind.createOp];
+    if (role === 'create') return kind.createOp ? [kind.createOp] : [];
     const methods = { read: ['get'], update: ['patch', 'put'], delete: ['delete'] }[role];
     return (operationsByName.get(kind.specName) ?? []).filter((o) => o.path === kind.itemPath && methods.includes(o.method));
   }

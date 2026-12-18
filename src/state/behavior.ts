@@ -24,13 +24,19 @@ export interface StateRule {
  */
 export interface ResourceBehavior {
   name: string;
-  /** The path of the collection that a POST fills, for example `/fabric/v4/routeAggregations`. Absent for an entry that has only seeds and lists. */
+  /** The path of the collection that a POST fills, for example `/fabric/v4/routeAggregations`. Absent for an entry that has `item` (Folly sets it from the item path at start), or only seeds and lists. */
   collection?: string;
   /**
-   * The property that holds the id. For an entry without `collection`: the property of each seed that holds its id.
-   * For an entry with `collection`: the collection has no item path in the spec (for example notes), and Folly keeps its resources by this property.
+   * The property that holds the id. With `item`: an override, for when Folly cannot find the property in the spec. With `collection`: the
+   * collection has no item path in the spec (for example notes), and Folly keeps its resources by this property. With neither: the entry has
+   * seeds and lists only (for example accounts), and this is the property of each seed that holds its id.
    */
   key?: string;
+  /**
+   * The path of one resource that the spec reads, for example `/fabric/v4/metros/{metroCode}`. The resource needs no create operation:
+   * seeds fill it. Folly derives the collection from the path. `key` names the id property when Folly cannot find it.
+   */
+  item?: string;
   /** Resources that exist when Folly starts. */
   seed: SeedItem[];
   /** What the list and search operations return. */

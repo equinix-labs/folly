@@ -204,8 +204,31 @@ resources:
         return: all
 ```
 
-- **Seeds.** A seed goes straight into the store. No create operation runs. Every seed must give the id: the property that the URL of the resource uses (for an entry with `collection`, Folly finds it in the spec), or `key` for an entry with no `collection`. Folly refuses to start when a seed has no id, when two seeds have the same id, or when a seed does not match the read response of the spec. A seed gets the same behavior as a created resource: reads, `ETag`, changes, deletes, and the state machine of its entry. A seed under a parent gives `path: { <parent parameter>: <value> }` next to `body`.
-- **`collection` or `key`.** An entry has `collection` (a `POST` operation that Folly keeps resources for) or `key` (seeds and lists only, for resources that no create operation makes, such as the accounts of a metro).
+- **Seeds.** A seed goes straight into the store. No create operation runs. Every seed must give the id: the property that the URL of the resource uses (for an entry with `item` or `collection`, Folly finds it in the spec), or `key` for an entry with neither `item` nor `collection`. Folly refuses to start when a seed has no id, when two seeds have the same id, or when a seed does not match the read response of the spec. A seed gets the same behavior as a created resource: reads, `ETag`, changes, deletes, and the state machine of its entry. A seed under a parent gives `path: { <parent parameter>: <value> }` next to `body`.
+- **`item`, `collection`, or `key`.** An entry has `item` (the path of one resource that the spec reads), `collection` (a `POST` operation that Folly keeps resources for), or `key` alone (seeds and lists only, for a list that has no path for one resource, such as the accounts of a metro).
+- **`item`.** A resource that the spec reads can have seeds, whether or not any operation creates it. Reference data such as a metro or a router package is an example. Name the path of one resource, and the seeds fill it:
+
+  ```yaml
+  resources:
+    - name: metro
+      item: /fabric/v4/metros/{metroCode}
+      seed:
+        - body: { code: SV, name: Silicon Valley, type: XF_METRO, region: AMER, href: https://api.equinix.com/fabric/v4/metros/SV }
+      lists:
+        - operation: GET /fabric/v4/metros
+          return: all
+    - name: router-package
+      item: /fabric/v4/routerPackages/{routerPackageCode}
+      key: code                                  # the property that holds the id, when Folly cannot find it
+      seed:
+        - body: { code: STANDARD, type: ROUTER_PACKAGE }
+  ```
+
+  - **Same store.** A seed of an `item` entry is a resource like any other. A read, a list, `ETag`, a change, a delete, and a lifecycle work as they do for a resource that a client creates. A read of an id that no seed has gets the 404 of the spec.
+  - **Collection.** Folly takes the collection path from the item path (the path without its last segment). A `lists` rule names the `GET` of that collection.
+  - **Id property.** Folly finds it in the example of the read response: the property whose value ends the `href`. If the spec has no such example, Folly refuses to start and asks for `key`.
+  - **Creates.** An `item` entry works for a resource that a `POST` creates too. Folly then uses the create operation as usual. A scenario slot needs a `POST`, so a slot cannot name a collection that only has an `item` entry.
+  - **Media type.** Folly checks each seed against the success response with the media type that the spec declares. Some specs declare `application/json; charset=UTF-8`.
 - **`collection` with `key`.** Some collections have a `POST` and a `GET` list, but the spec has no path for one resource (for example the notes of a LOA). Folly cannot find such a collection by itself, because it cannot tell it from an operation like a search. Name it with both keys:
 
   ```yaml
