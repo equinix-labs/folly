@@ -243,6 +243,18 @@ resources:
 
   A create then returns the request values with a new id (a `uuid` in `key`), the same as for other resources, and the new resource shows in the list of its parent. A client cannot read, change, or delete one resource, because the spec has no operation for it. The create response has no `Location` header. `lifecycle` and `gone` are not allowed. Folly refuses to start when the spec has a path for one resource of the collection (remove `key`), or when no spec has the `POST`.
 - **List rules.** `operation` is a `GET` or a `POST` (a search). `return` is `all` or a list of ids. For a collection under a parent, `all` returns the resources of the parent in the path. A resource that is gone is left out. A resource in a deleted state stays in. An id that does not exist gets a `warn` in the log.
+- **`from`.** A list under one resource can come from a property of that resource, with no seed of its own. An example is the metros of a service profile. The profile has a `metros` property, and `GET /serviceProfiles/{serviceProfileId}/metros` lists the same objects. Put the rule in the entry of the parent, and name the property with a JSON pointer in place of `return`:
+
+  ```yaml
+  resources:
+    - name: service-profile
+      collection: POST /fabric/v4/serviceProfiles
+      lists:
+        - operation: GET /fabric/v4/serviceProfiles/{serviceProfileId}/metros
+          from: /metros
+  ```
+
+  The path of the operation must have the id parameter of the parent (`{serviceProfileId}`). Folly reads the stored profile that the path names, takes the list at `/metros`, honors `offset` and `limit`, sets `pagination.total`, and checks the response against the spec. A seeded profile and a profile that a client created both work, because the list is the property of the stored resource. A profile without the property gives an empty list, and a profile that does not exist gets the 404 of the spec. `from` is not allowed in a scenario file.
 - **`when`.** A `match` rule (`body`, `query`, `header`, and `path`). The first rule that the request satisfies answers. A rule with no `when` takes every request that no earlier rule took. When no rule matches, the request goes the plain way (the store and the spec example, as without list rules). Folly logs a `warn` that names the reason for each rule.
 - **The response.** Folly asks Prism for the example response, puts the resources in its list (the body, or `/data`, or the first list property, or the JSON pointer in `items`), and honors `offset` and `limit` of the query. It sets `pagination.total` to the real number of resources. It then checks the response against the spec. A seed that does not fit gets Prism's `VIOLATIONS` response (500).
 - **Filters and sorting.** Folly does not filter or sort. A query parameter or a body value that no `when` names is ignored, and Folly logs a `warn` that names it. The order is the order of the store: seeds first, then the resources that clients created.

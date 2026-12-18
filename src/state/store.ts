@@ -465,17 +465,7 @@ export class ResourceStore {
     if (!kind || !store) return { items, missing: ids === 'all' ? [] : ids };
     const requested = extractPathParams(op.path, request.url.path);
     const parents = pathParams(kind.collectionPath).filter((p) => p in requested);
-    const visible = (resource: Resource): Obj | undefined => {
-      if (resource.gone || (resource.deleted && !kind.deleteState)) return undefined;
-      const body = clone(resource.body);
-      const lifecycle = resource.behavior ?? this.behaviors.get(kind);
-      if (lifecycle && lifecycle.stateProperty in body) {
-        const view = advance(lifecycle, { state: body[lifecycle.stateProperty], reads: resource.readsInState, gone: false, since: resource.since }, this.now());
-        if (view.gone) return undefined;
-        body[lifecycle.stateProperty] = view.state;
-      }
-      return body;
-    };
+    const visible = (resource: Resource) => this.visibleBody(kind, resource);
     if (ids === 'all') {
       for (const resource of store.values()) {
         if (parents.some((p) => resource.scope[p] !== requested[p])) continue;
@@ -491,6 +481,33 @@ export class ResourceStore {
       else missing.push(id);
     }
     return { items, missing };
+  }
+
+  /** The body of a resource as a list or a derived list shows it (with the state that is due), or undefined when the resource is gone. */
+  private visibleBody(kind: ResourceKind, resource: Resource): Obj | undefined {
+    if (resource.gone || (resource.deleted && !kind.deleteState)) return undefined;
+    const body = clone(resource.body);
+    const lifecycle = resource.behavior ?? this.behaviors.get(kind);
+    if (lifecycle && lifecycle.stateProperty in body) {
+      const view = advance(lifecycle, { state: body[lifecycle.stateProperty], reads: resource.readsInState, gone: false, since: resource.since }, this.now());
+      if (view.gone) return undefined;
+      body[lifecycle.stateProperty] = view.state;
+    }
+    return body;
+  }
+
+  /**
+   * The list that a list rule with `from` returns: the value at `pointer` of the resource that the request path names (its id is the path
+   * parameter of the item path of the entry). `found` is false when that resource does not exist or is gone. A property that is not a list gives an empty list.
+   */
+  derive(behavior: ResourceBehavior, op: IHttpOperation, request: IHttpRequest, pointer: string): { found: boolean; items: Obj[] } {
+    const kind = this.kinds.find((k) => k.collectionPath === behavior.collection);
+    const id = kind ? extractPathParams(op.path, request.url.path)[kind.idParam] : undefined;
+    const resource = kind && id !== undefined ? this.resources.get(kind)?.get(id) : undefined;
+    const body = kind && resource ? this.visibleBody(kind, resource) : undefined;
+    if (!body) return { found: false, items: [] };
+    const value = readPointer(body, pointer);
+    return { found: true, items: Array.isArray(value) ? value.filter(isObj).map((v) => clone(v)) : [] };
   }
 
   /** The create request names a parent (the collection is under the item path of another kind), and the parent does not exist or is gone. */

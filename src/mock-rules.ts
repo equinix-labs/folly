@@ -39,6 +39,11 @@ export interface ListRule {
   when?: MatchRule;
   /** `all`: every resource of the entry (for a collection under a parent: of that parent). Or the ids of the resources to return. */
   return: 'all' | string[];
+  /**
+   * For a list under one resource (for example `GET /serviceProfiles/{serviceProfileId}/metros`): a JSON pointer to a property of that
+   * resource (for example `/metros`). The list is the value of the property. A rule has `from` or `return`, and `return` is `all` when `from` is set.
+   */
+  from?: string;
   /** JSON pointer to the list in the response body. Without it, Folly uses the body (if it is a list), or `/data`, or the first list property. */
   items?: string;
 }

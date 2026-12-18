@@ -142,6 +142,26 @@ paths:
             application/json; charset=UTF-8:
               schema: { $ref: '#/components/schemas/Part' }
               example: { uuid: 1a1b2c3d-1111-4222-8333-444455556666, label: example }
+  /gadgets/{gadgetId}/labels:
+    get:
+      operationId: listGadgetLabels
+      parameters:
+        - { name: gadgetId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: offset, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: The labels of a gadget
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Label' } }, pagination: { $ref: '#/components/schemas/Pagination' } } }
+              example: { data: [{ code: XX, title: example }], pagination: { offset: 0, limit: 20, total: 1 } }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { type: array, items: { type: object } }
+              example: [{ errorCode: G-404 }]
   /gadgets/{gadgetId}/notes:
     parameters:
       - { name: gadgetId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -228,6 +248,12 @@ components:
         uuid: { type: string, format: uuid }
         name: { type: string }
         state: { type: string, enum: [PROVISIONING, PROVISIONED, ACTIVE, DELETED] }
+        labels: { type: array, items: { $ref: '#/components/schemas/Label' } }
+    Label:
+      type: object
+      properties:
+        code: { type: string }
+        title: { type: string }
     Part:
       type: object
       properties:

@@ -289,6 +289,11 @@ export class Gateway {
       for (const rule of behavior.lists) {
         const where = `resources "${behavior.name}" list "${rule.name}"`;
         const op = await this.checkList(where, rule, operationsByName);
+        if (rule.from !== undefined) {
+          const kind = this.store?.kinds.find((k) => k.collectionPath === behavior.collection);
+          if (!kind?.itemPath) throw new Error(`${where}: "from" needs an entry with a path for one resource (an "item" or a "collection" that the spec reads)`);
+          if (!op.path.includes(`{${kind.idParam}}`)) throw new Error(`${where}: "from" reads a property of the resource in the path, so ${refText(rule.operation)} must have the path parameter {${kind.idParam}} (the id of ${kind.itemPath})`);
+        }
         const key = opKey(op.method, op.path);
         const known = this.lists.get(key);
         if (known && known.behavior !== behavior) throw new Error(`${where}: the operation ${refText(rule.operation)} also has list rules in the entry "${known.behavior.name}". Put the rules of one operation in one entry.`);
@@ -369,7 +374,18 @@ export class Gateway {
     const pointer = findListPointer(response.body, rule.items);
     if (pointer === undefined) return problemFromTemplate(UNPROCESSABLE_ENTITY, `Folly finds no list in the response of ${label}. Set "items" in the list rule "${rule.name}".`);
 
-    const { items, missing } = this.store.list(behavior, operation, request, ids);
+    let items: Array<Record<string, unknown>>;
+    let missing: string[] = [];
+    if (rule.from !== undefined) {
+      const derived = this.store.derive(behavior, operation, request, rule.from);
+      if (!derived.found) {
+        this.log('info', `${label} -> 404 (list ${rule.name}: no resource ${request.url.path} to take ${rule.from} from)`);
+        return this.notFound(specName, request, `The resource of ${request.url.path} does not exist.`);
+      }
+      items = derived.items;
+    } else {
+      ({ items, missing } = this.store.list(behavior, operation, request, ids));
+    }
     if (missing.length) this.log('warn', `${label}: list rule "${rule.name}" returns no resource for the ids ${missing.join(', ')}. They do not exist, or they are gone.`);
     const used = new Set([...Object.keys(rule.when?.query ?? {}), ...Object.keys(rule.when?.body ?? {}).map((p) => p.split('/')[1] ?? ''), 'offset', 'limit']);
     const ignored = [

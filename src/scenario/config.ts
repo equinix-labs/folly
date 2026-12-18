@@ -349,13 +349,19 @@ export function parseLists(where: string, raw: unknown, problems: string[], inSc
       problems.push(`${w}: must be a mapping`);
       continue;
     }
-    for (const k of Object.keys(l)) if (!['name', 'operation', 'when', 'return', 'items'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
+    for (const k of Object.keys(l)) if (!['name', 'operation', 'when', 'return', 'from', 'items'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
     const operation = parseOperationRef(l.operation);
     if (!operation) problems.push(`${w}: "operation" must look like "GET /path/of/the/list" or "POST /path/of/the/search"`);
     else if (operation.method !== 'get' && operation.method !== 'post') problems.push(`${w}: a list operation is a GET or a POST`);
     const when = parseMatch(`${w}.when`, l.when, problems, true);
-    const ret = l.return;
-    if (inScenario) {
+    const from = l.from;
+    if (from !== undefined && (typeof from !== 'string' || !from.startsWith('/'))) problems.push(`${w}: "from" must be a JSON pointer to a property of the resource in the path, for example "/metros"`);
+    if (from !== undefined && inScenario) problems.push(`${w}: "from" is not allowed in a scenario file`);
+    if (from !== undefined && l.return !== undefined) problems.push(`${w}: has "from" and "return". Use one of them`);
+    const ret = from !== undefined && l.return === undefined ? 'all' : l.return;
+    if (from !== undefined) {
+      // checked above
+    } else if (inScenario) {
       if (!(Array.isArray(ret) && ret.length > 0 && ret.every((v) => typeof v === 'string' || typeof v === 'number'))) problems.push(`${w}: "return" must be a list of references to resources of the scenario (for example [$primary]) or of resource ids`);
     } else if (ret !== 'all' && !(Array.isArray(ret) && ret.length > 0 && ret.every((v) => typeof v === 'string' || typeof v === 'number'))) {
       problems.push(`${w}: "return" must be "all" or a list of resource ids`);
@@ -367,6 +373,7 @@ export function parseLists(where: string, raw: unknown, problems: string[], inSc
         operation,
         ...(when ? { when } : {}),
         return: ret === 'all' ? 'all' : (ret as Array<string | number>).map(String),
+        ...(typeof from === 'string' && from.startsWith('/') ? { from } : {}),
         ...(typeof l.items === 'string' ? { items: l.items } : {}),
       });
     }

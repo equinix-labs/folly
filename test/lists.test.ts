@@ -312,3 +312,45 @@ resources:
     expect(() => parseConfig(`resources:\n  - name: g\n    item: /regions/{regionCode}\n    collection: POST /gadgets\n`, FILE)).toThrow(/has "item" and "collection"/);
   });
 });
+
+describe('from: a list that is a property of the resource in the path', () => {
+  const derived = `
+resources:
+  - name: gadget
+    collection: POST /gadgets
+    seed:
+      - body: { uuid: ${G1}, name: first, state: ACTIVE, labels: [{ code: A, title: Alpha }, { code: B, title: Beta }] }
+      - body: { uuid: ${G2}, name: second, state: ACTIVE }
+    lists:
+      - operation: GET /gadgets/{gadgetId}/labels
+        from: /labels
+`;
+
+  it('returns the property of the gadget that the path names, with the real total', async () => {
+    const s = await start(derived);
+    const r = await s.send({ method: 'GET', path: `/gadgets/${G1}/labels` });
+    expect(r.status).toBe(200);
+    expect(s.body(r)).toEqual({ data: [{ code: 'A', title: 'Alpha' }, { code: 'B', title: 'Beta' }], pagination: { offset: 0, limit: 20, total: 2 } });
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G1}/labels`, query: { limit: '1' } })).data).toEqual([{ code: 'A', title: 'Alpha' }]);
+  });
+
+  it('returns an empty list for a gadget without the property, and the 404 of the spec for a gadget that does not exist', async () => {
+    const s = await start(derived);
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${G2}/labels` })).data).toEqual([]);
+    const missing = await s.send({ method: 'GET', path: '/gadgets/99999999-9999-4999-8999-999999999999/labels' });
+    expect(missing.status).toBe(404);
+  });
+
+  it('shows the labels of a gadget that a client creates', async () => {
+    const s = await start(derived);
+    const created = await s.send({ method: 'POST', path: '/gadgets', headers: json, body: { name: 'made', labels: [{ code: 'Z', title: 'Zed' }] } });
+    const id = s.body(created).uuid;
+    expect(s.body(await s.send({ method: 'GET', path: `/gadgets/${id}/labels` })).data).toEqual([{ code: 'Z', title: 'Zed' }]);
+  });
+
+  it('refuses to start when the rule does not fit, and when the config is wrong', async () => {
+    await expect(start(derived.replace('GET /gadgets/{gadgetId}/labels', 'GET /accounts/{region}'))).rejects.toThrow(/must have the path parameter \{gadgetId\}/);
+    expect(() => parseConfig(`${derived}        return: all\n`, FILE)).toThrow(/has "from" and "return"/);
+    expect(() => parseConfig(derived.replace('from: /labels', 'from: labels'), FILE)).toThrow(/"from" must be a JSON pointer/);
+  });
+});
