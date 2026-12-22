@@ -5,7 +5,7 @@ import { extractPathParams } from '../path.js';
 import { UNKNOWN, readPointer, writePointer } from '../scenario/expressions.js';
 import type { IHttpOperation, IHttpRequest, IHttpResponse } from '../prism.js';
 import { ScenarioError } from '../scenario/errors.js';
-import { GONE, advance, applyCompute } from './behavior.js';
+import { GONE, advance, applyCompute, statePointer } from './behavior.js';
 import type { ResourceBehavior } from './behavior.js';
 
 type Obj = Record<string, unknown>;
@@ -238,6 +238,23 @@ function deepMerge(target: Obj, source: Obj): Obj {
   return target;
 }
 
+/** The state at a JSON pointer, or undefined when the resource has no value there. */
+function readState(body: Obj, pointer: string): unknown {
+  const value = readPointer(body, pointer);
+  return value === UNKNOWN ? undefined : value;
+}
+
+/** Copy the values of `defaults` into `target`, except the values that the request body has. Objects merge. */
+function fillMissing(target: Obj, defaults: Obj, request: unknown): void {
+  for (const [k, v] of Object.entries(defaults)) {
+    const sent = isObj(request) ? request[k] : undefined;
+    if (isObj(v)) {
+      if (!isObj(target[k])) target[k] = {};
+      fillMissing(target[k] as Obj, v, sent);
+    } else if (sent === undefined) target[k] = clone(v);
+  }
+}
+
 /** RFC 7386. */
 function mergePatch(target: Obj, patch: Obj): Obj {
   for (const [k, v] of Object.entries(patch)) {
@@ -286,6 +303,9 @@ export class ResourceStore {
   private counter = 1000;
   private readonly behaviors = new Map<ResourceKind, ResourceBehavior>();
   private readonly seedOnly = new Map<string, SeedOnly>();
+  /** The bodies of the seeds of each `resources` entry, by name. A compute rule with `seeds` reads them. */
+  private readonly seedBodies = new Map<string, Obj[]>();
+  private readonly seedsOf = (name: string): Obj[] => this.seedBodies.get(name) ?? [];
   /**
    * Keep the kinds for which Folly finds the id property in a sample body of the create response.
    * A kind without an id property keeps no resources, so its operations return the spec example.
@@ -388,7 +408,13 @@ export class ResourceStore {
 
   /** Give the resources of some collections a lifecycle. Throws when a collection is not one that Folly keeps resources for. */
   useBehaviors(behaviors: ResourceBehavior[]): void {
+    for (const behavior of behaviors) this.seedBodies.set(behavior.name, behavior.seed.map((item) => clone(item.body)));
     for (const behavior of behaviors) {
+      for (const rule of behavior.compute) {
+        if (rule.seeds !== undefined && !(this.seedBodies.get(rule.seeds)?.length)) {
+          throw new ScenarioError(`resources: "${behavior.name}" compute: "seeds" names "${rule.seeds}", and no resources entry of that name has seeds`);
+        }
+      }
       if (behavior.collection === undefined) {
         this.seedOnly.set(behavior.name, { key: behavior.key as string, items: new Map() });
         continue;
@@ -488,10 +514,11 @@ export class ResourceStore {
     if (resource.gone || (resource.deleted && !kind.deleteState)) return undefined;
     const body = clone(resource.body);
     const lifecycle = resource.behavior ?? this.behaviors.get(kind);
-    if (lifecycle && lifecycle.stateProperty in body) {
-      const view = advance(lifecycle, { state: body[lifecycle.stateProperty], reads: resource.readsInState, gone: false, since: resource.since }, this.now());
+    const pointer = lifecycle ? statePointer(lifecycle.stateProperty) : '';
+    if (lifecycle && readPointer(body, pointer) !== UNKNOWN) {
+      const view = advance(lifecycle, { state: readState(body, pointer), reads: resource.readsInState, gone: false, since: resource.since }, this.now());
       if (view.gone) return undefined;
-      body[lifecycle.stateProperty] = view.state;
+      writePointer(body, pointer, view.state);
     }
     return body;
   }
@@ -592,12 +619,17 @@ export class ResourceStore {
       if (options.violations(built.reply) > before) built = build(true);
       const { reply, resource } = built;
       if (behavior) {
-        Object.assign(reply, clone(behavior.onCreate));
-        Object.assign(resource, clone(behavior.onCreate));
-        applyCompute(behavior.compute, resource, randomUUID);
-        // The reply shows the computed values too. Copy the lists that the reply has from the resource, so that generated ids are the same.
+        deepMerge(reply, behavior.onCreate);
+        deepMerge(resource, behavior.onCreate);
+        if (behavior.defaults) {
+          fillMissing(reply, behavior.defaults, request.body);
+          fillMissing(resource, behavior.defaults, request.body);
+        }
+        applyCompute(behavior.compute, resource, randomUUID, this.seedsOf);
+        // The reply shows the computed values too. Copy the lists and the objects that the reply has from the resource, so that generated ids are the same.
         for (const rule of behavior.compute) {
-          if (readPointer(reply, rule.each) !== UNKNOWN) writePointer(reply, rule.each, clone(readPointer(resource, rule.each)));
+          const pointer = (rule.each ?? rule.at) as string;
+          if (readPointer(reply, pointer) !== UNKNOWN) writePointer(reply, pointer, clone(readPointer(resource, pointer)));
         }
       }
       // The id of the new resource is in the Location header too (some clients read only that).
@@ -631,22 +663,23 @@ export class ResourceStore {
       return { notFound: true, ...(resource?.gone && behavior?.gone?.errorCode ? { errorCode: behavior.gone.errorCode } : {}) };
     }
     // The state after the reads that are due. A read, a delete, and a change all see this state.
-    const view = behavior ? advance(behavior, { state: resource.body[behavior.stateProperty], reads: resource.readsInState, gone: false, since: resource.since }, this.now()) : undefined;
+    const prop = behavior ? statePointer(behavior.stateProperty) : '';
+    const view = behavior ? advance(behavior, { state: readState(resource.body, prop), reads: resource.readsInState, gone: false, since: resource.since }, this.now()) : undefined;
     if (behavior && view?.gone) {
       resource.gone = true;
       return { notFound: true, ...(behavior.gone?.errorCode ? { errorCode: behavior.gone.errorCode } : {}) };
     }
-    const prop = behavior?.stateProperty as string;
     const hasId = isObj(response.body) && (kind.idProperty as string) in response.body;
 
     const etag = etagHeader(response, resource);
     if (role === 'read' && view) {
-      const body = { ...clone(resource.body), [prop]: view.state };
+      const body = clone(resource.body);
+      writePointer(body, prop, view.state);
       return {
         body,
         ...(etag ? { headers: etag } : {}),
         commit: () => {
-          resource.body[prop] = view.state;
+          writePointer(resource.body, prop, view.state);
           resource.readsInState = view.reads + 1;
           resource.since = view.since;
         },
@@ -663,7 +696,7 @@ export class ResourceStore {
           resource.readsInState = 0;
           resource.since = this.now();
           if (next === GONE) resource.gone = true;
-          else resource.body[prop] = next;
+          else writePointer(resource.body, prop, next);
         },
       };
     }
@@ -690,8 +723,8 @@ export class ResourceStore {
     else return undefined;
     next[kind.idProperty as string] = resource.body[kind.idProperty as string];
     if (behavior && view) {
-      next[prop] = target?.onUpdate ?? view.state;
-      applyCompute(behavior.compute, next, randomUUID);
+      writePointer(next, prop, target?.onUpdate ?? view.state);
+      applyCompute(behavior.compute, next, randomUUID, this.seedsOf);
     }
     const changed = etagHeader(response, resource, resource.revision + 1);
     return {

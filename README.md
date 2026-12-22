@@ -162,7 +162,8 @@ resources:
 ```
 
 - `collection` is the `POST` operation that creates the resources. Folly must keep resources for it (see "Resources and the store").
-- `stateProperty` is the property that holds the state. The default is `state`.
+- `stateProperty` is the property that holds the state. The default is `state`. It can also be a JSON pointer to a nested property, for example `/operation/equinixStatus`. Folly then reads and writes the state there, and `onCreate` must set it (`onCreate: { operation: { equinixStatus: PROVISIONING } }`).
+- `onCreate` sets the values of a new resource. An object merges with the object of the request, and the values of `onCreate` win. Any other value replaces the value of the request. `defaults` has the same form, but a value of `defaults` applies only when the request does not send it: `defaults: { notMatchedRuleAction: DENY, location: { region: AMER } }`.
 - `after: { reads: N }, to: S`: after N reads in this state, the resource moves to `S`. The N reads still show the old state.
 - `after: { duration: 90s }, to: S`: after the resource has been in this state for that time, it moves to `S`, whatever the number of reads. A rule has `reads` or `duration`, not both. A chain of timed states moves at the exact times, so it does not depend on when a client reads. `gone` is the end of a lifecycle: a read gets the 404 of the spec, with the `errorCode` of `gone` in the first error.
 - `onDelete` and `onUpdate` (a PATCH or a PUT) set the state after that call. A state without an `after` rule stays until a call changes it. A resource without `onDelete` for its state is deleted as for a resource without a lifecycle.
@@ -182,6 +183,24 @@ resources:
       table: { SV: { name: Silicon Valley, displayName: Silicon Valley } }
     - each: /accessPointTypeConfigs
       generate: uuid
+  ```
+
+  `at` with `lookup`, `seeds`, `by`, and `copy` sets values of one object from seeded data, for a value that the API derives from a code in the request. `at` is a JSON pointer to an object in the resource, and `lookup` is a property of that object. `seeds` is the name of a `resources` entry that has seeds, and `by` is the property of a seed that `lookup` must equal. `copy` maps a property name of the object to a JSON pointer in the seed. The values replace the values of the object, in a new resource and again after a PUT or a PATCH. An object with no `lookup` value, or with no matching seed, does not change. Folly refuses to start when no entry of that name has seeds:
+
+  ```yaml
+  resources:
+    - name: metro
+      key: code
+      seed:
+        - body: { code: SV, name: Silicon Valley, region: AMER }
+    - name: cloud-router
+      collection: POST /fabric/v4/routers
+      compute:
+        - at: /location
+          lookup: metroCode
+          seeds: metro
+          by: code
+          copy: { metroName: /name, region: /region }
   ```
 
 ### Seeds and list rules (prototype)

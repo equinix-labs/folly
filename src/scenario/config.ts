@@ -227,7 +227,7 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
       problems.push(`${where}: must be a mapping`);
       continue;
     }
-    for (const k of Object.keys(r)) if (!['name', 'collection', 'item', 'key', 'stateProperty', 'onCreate', 'lifecycle', 'gone', 'compute', 'seed', 'lists'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
+    for (const k of Object.keys(r)) if (!['name', 'collection', 'item', 'key', 'stateProperty', 'onCreate', 'defaults', 'lifecycle', 'gone', 'compute', 'seed', 'lists'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
     const name = typeof r.name === 'string' && r.name ? r.name : undefined;
     if (!name) problems.push(`${where}: needs a "name"`);
     else if (names.has(name)) problems.push(`${where}: the name "${name}" is used twice`);
@@ -243,7 +243,9 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
     const seed = parseSeed(`${where}.seed`, r.seed, problems, r.collection !== undefined || r.item !== undefined);
     const lists = parseLists(`${where}.lists`, r.lists, problems);
     if (r.stateProperty !== undefined && typeof r.stateProperty !== 'string') problems.push(`${where}: "stateProperty" must be a string`);
+    if (r.stateProperty === '' || r.stateProperty === '/') problems.push(`${where}: "stateProperty" must be a property name or a JSON pointer, for example "state" or "/operation/status"`);
     if (r.onCreate !== undefined && !isObj(r.onCreate)) problems.push(`${where}: "onCreate" must be a mapping of values`);
+    if (r.defaults !== undefined && !isObj(r.defaults)) problems.push(`${where}: "defaults" must be a mapping of values`);
     const compute = parseCompute(`${where}.compute`, r.compute, problems);
     let gone: ResourceBehavior['gone'];
     if (r.gone !== undefined) {
@@ -300,6 +302,7 @@ export function parseResources(raw: unknown, problems: string[]): ResourceBehavi
         lists,
         stateProperty: typeof r.stateProperty === 'string' ? r.stateProperty : 'state',
         onCreate: isObj(r.onCreate) ? r.onCreate : {},
+        ...(isObj(r.defaults) ? { defaults: r.defaults } : {}),
         lifecycle,
         compute,
         ...(gone ? { gone } : {}),
@@ -421,7 +424,19 @@ function parseCompute(where: string, raw: unknown, problems: string[]): ComputeR
       problems.push(`${w}: must be a mapping`);
       continue;
     }
-    for (const k of Object.keys(c)) if (!['each', 'from', 'copy', 'lookup', 'table', 'generate'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
+    for (const k of Object.keys(c)) if (!['each', 'from', 'copy', 'lookup', 'table', 'generate', 'at', 'seeds', 'by'].includes(k)) problems.push(`${w}: unknown key "${k}"`);
+    if (c.at !== undefined) {
+      const pointers = isObj(c.copy) && Object.keys(c.copy).length > 0 && Object.values(c.copy).every((v) => typeof v === 'string' && v.startsWith('/'));
+      if (c.each !== undefined || c.from !== undefined || c.table !== undefined || c.generate !== undefined) problems.push(`${w}: a rule with "at" has no "each", "from", "table", or "generate"`);
+      else if (typeof c.at !== 'string' || !c.at.startsWith('/') || typeof c.lookup !== 'string' || typeof c.seeds !== 'string' || typeof c.by !== 'string' || !pointers) {
+        problems.push(`${w}: "at" is a JSON pointer to an object, "lookup" is a property of that object, "seeds" is the name of a resources entry with seeds, "by" is a property of its seeds, and "copy" maps property names to JSON pointers in a seed`);
+      } else out.push({ at: c.at, lookup: c.lookup, seeds: c.seeds, by: c.by, copy: c.copy as Record<string, string> });
+      continue;
+    }
+    if (c.seeds !== undefined || c.by !== undefined) {
+      problems.push(`${w}: "seeds" and "by" need "at"`);
+      continue;
+    }
     if (typeof c.each !== 'string' || !c.each.startsWith('/')) {
       problems.push(`${w}: "each" must be a JSON pointer to a list, for example "/metros"`);
       continue;

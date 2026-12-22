@@ -70,7 +70,7 @@ export function parseScenarioFile(text: string, file: string): ScenarioDef {
       problems.push(`${where}: must be a mapping`);
       continue;
     }
-    for (const k of Object.keys(def)) if (!['collection', 'when', 'faults', 'stateProperty', 'onCreate', 'lifecycle', 'gone', 'compute'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
+    for (const k of Object.keys(def)) if (!['collection', 'when', 'faults', 'stateProperty', 'onCreate', 'defaults', 'lifecycle', 'gone', 'compute'].includes(k)) problems.push(`${where}: unknown key "${k}"`);
     if (typeof def.collection !== 'string') problems.push(`${where}: needs "collection" (the POST operation that creates the resource)`);
     const when = parseMatch(`${where}.when`, def.when, problems, true);
     const faults = parseSlotFaults(`${where}.faults`, def.faults, problems);

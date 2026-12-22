@@ -41,14 +41,22 @@ export interface ResourceBehavior {
   seed: SeedItem[];
   /** What the list and search operations return. */
   lists: ListRule[];
+  /** The property that holds the state: a name at the top level of the resource (`state`), or a JSON pointer (`/operation/equinixStatus`). */
   stateProperty: string;
-  /** Values that a new resource gets, in the create response and in the stored resource. */
+  /** Values that a new resource gets, in the create response and in the stored resource. Objects merge with the values of the request. Other values replace them. */
   onCreate: Record<string, unknown>;
+  /** Values that a new resource gets only when the request does not send them. Objects merge. */
+  defaults?: Record<string, unknown>;
   lifecycle: Record<string, StateRule>;
   /** Values that the API computes from the request. Folly adds them to a new resource, and to a resource after a PUT or a PATCH. */
   compute: ComputeRule[];
   /** What a read of a resource that is gone gets: the 404 of the spec, with this error code in the first error. */
   gone?: { errorCode?: string };
+}
+
+/** The JSON pointer of the state property: `state` is `/state`, and a pointer stays as it is. */
+export function statePointer(stateProperty: string): string {
+  return stateProperty.startsWith('/') ? stateProperty : `/${stateProperty.replace(/~/g, '~0').replace(/\//g, '~1')}`;
 }
 
 /**
@@ -87,7 +95,17 @@ export function advance(
  * - `generate`: the property of this name gets a new UUID when the item has no value for it.
  */
 export interface ComputeRule {
-  each: string;
+  /** A list in the resource. A rule with `at` has no `each`. */
+  each?: string;
+  /**
+   * `at`, `lookup`, `seeds`, `by`, and `copy` set values of one object from seeded data. `at` is a JSON pointer to an object in the
+   * resource, and `lookup` is a property of that object. `seeds` is the name of a `resources` entry that has seeds, and `by` is the
+   * property of a seed. The seed with `by` equal to the value of `lookup` gives the values: `copy` maps a property name of the
+   * object to a JSON pointer in the seed. No seed that matches, or no value in the object: the object does not change.
+   */
+  at?: string;
+  seeds?: string;
+  by?: string;
   from?: string;
   copy?: Record<string, string>;
   lookup?: string;
@@ -96,8 +114,28 @@ export interface ComputeRule {
 }
 
 /** Add the computed values to the resource body. */
-export function applyCompute(rules: ComputeRule[], body: Record<string, unknown>, newId: () => string): void {
+export function applyCompute(
+  rules: ComputeRule[],
+  body: Record<string, unknown>,
+  newId: () => string,
+  seedsOf: (name: string) => Record<string, unknown>[] = () => [],
+): void {
   for (const rule of rules) {
+    if (rule.at !== undefined) {
+      const target = readPointer(body, rule.at);
+      if (typeof target !== 'object' || target === null || Array.isArray(target)) continue;
+      const object = target as Record<string, unknown>;
+      const value = object[rule.lookup as string];
+      if (value === undefined || value === null) continue;
+      const seed = seedsOf(rule.seeds as string).find((candidate) => String(candidate[rule.by as string]) === String(value));
+      if (!seed) continue;
+      for (const [property, pointer] of Object.entries(rule.copy as Record<string, string>)) {
+        const copied = readPointer(seed, pointer);
+        if (copied !== UNKNOWN) object[property] = structuredClone(copied);
+      }
+      continue;
+    }
+    if (rule.each === undefined) continue;
     if (rule.from && rule.copy) {
       const source = readPointer(body, rule.from);
       if (Array.isArray(source)) {

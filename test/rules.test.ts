@@ -155,11 +155,112 @@ resources:
   });
 });
 
+describe('computed values from seeded data', () => {
+  const config = `
+resources:
+  - name: metro
+    key: code
+    seed:
+      - body: { code: SV, name: Silicon Valley, region: AMER }
+      - body: { code: DC, name: Washington, region: AMER }
+  - name: profile
+    collection: POST /profiles
+    compute:
+      - at: /location
+        lookup: metroCode
+        seeds: metro
+        by: code
+        copy: { metroName: /name, region: /region }
+`;
+
+  it('copies values of the seed that matches a property of an object', async () => {
+    const s = await start(config);
+    const created = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'p', location: { metroCode: 'SV' } } }));
+    expect(created.location).toEqual({ metroCode: 'SV', metroName: 'Silicon Valley', region: 'AMER' });
+    const read = s.body(await s.send({ method: 'GET', path: `/profiles/${created.uuid}` }));
+    expect(read.location).toEqual(created.location);
+  });
+
+  it('computes the values again after a PUT, and leaves an object with no matching seed as it is', async () => {
+    const s = await start(config);
+    const id = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'p', location: { metroCode: 'SV' } } })).uuid as string;
+    const put = s.body(await s.send({ method: 'PUT', path: `/profiles/${id}`, headers: json, body: { name: 'q', location: { metroCode: 'DC' } } }));
+    expect(put.location.metroName).toBe('Washington');
+    const other = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'r', location: { metroCode: 'XX' } } }));
+    expect(other.location).toEqual({ metroCode: 'XX' });
+  });
+
+  it('refuses to start when "seeds" names an entry with no seeds', async () => {
+    const bad = config.replace('seeds: metro', 'seeds: nowhere');
+    await expect(start(bad)).rejects.toThrow(/"seeds" names "nowhere"/);
+  });
+});
+
+describe('a state in a nested property', () => {
+  const config = `
+resources:
+  - name: profile
+    collection: POST /profiles
+    stateProperty: /operation/status
+    onCreate: { operation: { status: PROVISIONING } }
+    lifecycle:
+      PROVISIONING:   { after: { reads: 1 }, to: PROVISIONED }
+      PROVISIONED:    { onUpdate: PROVISIONING, onDelete: DEPROVISIONING }
+      DEPROVISIONING: { after: { reads: 1 }, to: DEPROVISIONED }
+`;
+  const status = async (s: Awaited<ReturnType<typeof start>>, id: string) => s.body(await s.send({ method: 'GET', path: `/profiles/${id}` })).operation.status;
+
+  it('follows the lifecycle through create, read, and update', async () => {
+    const s = await start(config);
+    const created = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'p', operation: { note: 'kept' } } }));
+    expect(created.operation).toEqual({ note: 'kept', status: 'PROVISIONING' });
+    const id = created.uuid as string;
+    expect(await status(s, id)).toBe('PROVISIONING');
+    expect(await status(s, id)).toBe('PROVISIONED');
+    await s.send({ method: 'PUT', path: `/profiles/${id}`, headers: json, body: { name: 'q' } });
+    expect(await status(s, id)).toBe('PROVISIONING');
+    expect(await status(s, id)).toBe('PROVISIONED');
+  });
+});
+
+describe('onCreate and defaults', () => {
+  const config = `
+resources:
+  - name: profile
+    collection: POST /profiles
+    onCreate: { state: ACTIVE, changeLog: { createdBy: folly } }
+    defaults: { mode: DENY, count: 0, location: { region: AMER } }
+`;
+
+  it('merges onCreate into the objects of the request', async () => {
+    const s = await start(config);
+    const created = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'p', changeLog: { note: 'x' } } }));
+    expect(created.changeLog).toEqual({ note: 'x', createdBy: 'folly' });
+    expect(created.state).toBe('ACTIVE');
+  });
+
+  it('gives a default only when the request does not send the value', async () => {
+    const s = await start(config);
+    const plain = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'p', location: { metroCode: 'SV' } } }));
+    expect(plain.mode).toBe('DENY');
+    expect(plain.count).toBe(0);
+    expect(plain.location).toEqual({ metroCode: 'SV', region: 'AMER' });
+    const sent = s.body(await s.send({ method: 'POST', path: '/profiles', headers: json, body: { name: 'q', mode: 'ALLOW', count: 3, location: { region: 'EMEA' } } }));
+    expect(sent.mode).toBe('ALLOW');
+    expect(sent.count).toBe(3);
+    expect(sent.location.region).toBe('EMEA');
+    expect(s.body(await s.send({ method: 'GET', path: `/profiles/${plain.uuid}` })).mode).toBe('DENY');
+  });
+});
+
 describe('the configuration keys', () => {
   it.each([
     ['a token operation that is not a POST', 'tokens:\n  - operation: GET /token\n', /a token operation is a POST/],
     ['a fixed response without a body', 'fixed:\n  - operation: GET /a\n', /needs a "body"/],
     ['a compute rule without a lookup or generate', 'resources:\n  - name: a\n    collection: POST /a\n    compute:\n      - each: /x\n', /needs "from" with "copy", "lookup" with "table", or "generate"/],
+    ['a compute rule with "at" and "each"', 'resources:\n  - name: a\n    collection: POST /a\n    compute:\n      - at: /x\n        each: /y\n', /a rule with "at" has no "each"/],
+    ['an empty stateProperty', 'resources:\n  - name: a\n    collection: POST /a\n    stateProperty: ""\n', /"stateProperty" must be a property name or a JSON pointer/],
+    ['defaults that is not a mapping', 'resources:\n  - name: a\n    collection: POST /a\n    defaults: 3\n', /"defaults" must be a mapping/],
     ['requireToken that is not true or false', 'requireToken: yes please\n', /"requireToken" must be true or false/],
   ])('rejects %s', (_label, config, message) => {
     expect(() => parseConfig(config, FILE)).toThrow(message);
