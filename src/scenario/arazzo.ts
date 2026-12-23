@@ -1,3 +1,5 @@
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { extname, join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ScenarioError } from './errors.js';
 import { parseCondition, parseValue } from './expressions.js';
@@ -168,4 +170,24 @@ export function parseArazzo(text: string, path: string): ArazzoDoc {
   if (workflows.size === 0) bad(path, 'has no workflows');
   if (problems.length) throw new ScenarioError(`${path} uses Arazzo features that Folly cannot mock`, problems);
   return { path, sources, workflows };
+}
+
+/** Read Arazzo files. A directory gives every `.arazzo.yaml` file in it, and in its folders. */
+export async function loadArazzoDocs(paths: string[]): Promise<ArazzoDoc[]> {
+  const files: string[] = [];
+  const collect = async (path: string): Promise<void> => {
+    let info;
+    try {
+      info = await stat(path);
+    } catch {
+      throw new ScenarioError(`Cannot read the Arazzo path ${path}`);
+    }
+    if (!info.isDirectory()) files.push(path);
+    else for (const name of (await readdir(path)).sort()) {
+      const full = join(path, name);
+      if ((await stat(full)).isDirectory() || (name.endsWith('.arazzo.yaml') && extname(name) === '.yaml')) await collect(full);
+    }
+  };
+  for (const path of paths) await collect(path);
+  return Promise.all(files.map(async (f) => parseArazzo(await readFile(f, 'utf8'), f)));
 }

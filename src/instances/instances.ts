@@ -149,6 +149,14 @@ export class Instances {
     return undefined;
   }
 
+  /** The instance and the slot that hold a resource, or undefined when no scenario instance holds it. */
+  holderOf(id: string): { label: string; scenario: string; slot: string } | undefined {
+    for (const instance of this.instances) {
+      for (const [slot, held] of instance.slots) if (held === id) return { label: instance.label, scenario: instance.scenario.name, slot };
+    }
+    return undefined;
+  }
+
   /** Call this after the store kept the new resource. */
   bind(choice: CreateChoice, id: string): void {
     const instance = choice.instance ?? this.start(choice.scenario);

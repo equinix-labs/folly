@@ -1,5 +1,9 @@
 #!/usr/bin/env node
+import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+import { analyze, renderReport } from './coverage/analyze.js';
+import { loadArazzoDocs } from './scenario/arazzo.js';
+import { fileRecorder, parseRecording } from './coverage/record.js';
 import { Gateway } from './gateway.js';
 import { createHttpServer } from './http-server.js';
 import { loadConfig } from './scenario/config.js';
@@ -13,12 +17,17 @@ Commands:
   sync    Download the OpenAPI descriptions from the API catalog into the spec directory.
   check   Check the spec directory against its lock file. Uses no network.
   serve   Start the mock server for the specs in the spec directory. Uses no network.
+  coverage  Report which steps of the Arazzo workflows that the scenarios implement a recording covered.
 
 Options:
   --out <dir>        Spec directory (default: specs)
   --catalog <url>    Catalog URL for sync (default: ${DEFAULT_CATALOG_URL})
   --only <a,b,...>   Use only these API names, for sync and serve (for example fabricv4,accesstokenv1)
   --config <file>    Scenario configuration for serve (a YAML file)
+  --record <file>    Write one JSON line for each request that serve answers (for coverage)
+  --recording <file> The recording that coverage reads
+  --flows <path,...> Arazzo files or directories for coverage (default: flows)
+  --json             Print the coverage report as JSON
   --port <number>    Port for serve (default: 4010)
   --host <address>   Address for serve (default: 127.0.0.1)
   -h, --help         Show this text
@@ -33,6 +42,10 @@ async function main(argv: string[]): Promise<number> {
       catalog: { type: 'string', default: DEFAULT_CATALOG_URL },
       only: { type: 'string' },
       config: { type: 'string' },
+      record: { type: 'string' },
+      recording: { type: 'string' },
+      flows: { type: 'string', default: 'flows' },
+      json: { type: 'boolean', default: false },
       port: { type: 'string', default: '4010' },
       host: { type: 'string', default: '127.0.0.1' },
       help: { type: 'boolean', short: 'h', default: false },
@@ -70,7 +83,7 @@ async function main(argv: string[]): Promise<number> {
         const line = `${new Date().toISOString()} ${level} ${message}`;
         if (level === 'warn') console.error(details === undefined ? line : `${line} ${JSON.stringify(details)}`);
         else console.log(line);
-      }, { ...(config ? { config } : {}), ...(config?.stateful !== undefined ? { stateful: config.stateful } : {}) });
+      }, { ...(config ? { config } : {}), ...(values.record ? { record: fileRecorder(values.record) } : {}), ...(config?.stateful !== undefined ? { stateful: config.stateful } : {}) });
       const server = createHttpServer(gateway);
       const port = Number(values.port);
       await new Promise<void>((resolve, reject) => {
@@ -84,6 +97,15 @@ async function main(argv: string[]): Promise<number> {
       await new Promise<void>((resolve) => {
         for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => server.close(() => resolve()));
       });
+      return 0;
+    }
+    if (command === 'coverage') {
+      if (!values.config || !values.recording) throw new ScenarioError('coverage needs --config <file> and --recording <file>');
+      const config = await loadConfig(values.config);
+      const docs = await loadArazzoDocs(values.flows.split(',').filter(Boolean));
+      const exchanges = parseRecording(await readFile(values.recording, 'utf8'), values.recording);
+      const report = analyze(docs, config.scenarioFiles, exchanges);
+      console.log(values.json ? JSON.stringify(report, null, 2) : renderReport(report));
       return 0;
     }
     if (command === 'check') {

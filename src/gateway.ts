@@ -15,6 +15,8 @@ import { Instances } from './instances/instances.js';
 import type { SlotFault } from './instances/files.js';
 import type { CreateChoice } from './instances/instances.js';
 import { extractPathParams } from './path.js';
+import { fingerprint, redact } from './coverage/record.js';
+import type { Exchange } from './coverage/record.js';
 import { ResourceStore, type ResourceKind, collectionOnlyKind, discoverKinds, itemKind, schemaProperties } from './state/store.js';
 import type { JsonSchema } from './state/store.js';
 
@@ -35,6 +37,15 @@ export interface GatewayOptions {
   now?: () => number;
   /** Keep the resources that clients create, so that later responses match (default: true). */
   stateful?: boolean;
+  /** Called with each request that Folly answered. The coverage analysis reads these. */
+  record?: (exchange: Exchange) => void;
+}
+
+/** What `respond` learns about a request, for the recording. */
+interface Trace {
+  operation?: IHttpOperation;
+  issuedToken?: string;
+  createdId?: string;
 }
 
 export interface GatewayRequest {
@@ -209,6 +220,7 @@ export class Gateway {
         }
       }
     }
+    if (options.record) gateway.record = options.record;
     gateway.useRules(options.config, operationsByName);
     if (options.config?.resources.length) {
       if (!gateway.store) throw new Error('The configuration has "resources", and "stateful: false" turns the resource store off');
@@ -451,6 +463,53 @@ export class Gateway {
   }
 
   async handle(request: GatewayRequest): Promise<GatewayResponse> {
+    const trace: Trace = {};
+    const response = await this.respond(request, trace);
+    this.record?.(this.exchangeOf(request, response, trace));
+    return response;
+  }
+
+  private seq = 0;
+  private record: GatewayOptions['record'];
+
+  private exchangeOf(request: GatewayRequest, response: GatewayResponse, trace: Trace): Exchange {
+    const json = (text: string | undefined): unknown => {
+      if (text === undefined) return undefined;
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        return undefined;
+      }
+    };
+    const operation = trace.operation;
+    const pathParams = operation ? extractPathParams(operation.path, request.path) : {};
+    const responseBody = json(response.body);
+    const names = Object.values(pathParams);
+    const fromBody = typeof responseBody === 'object' && responseBody !== null && !Array.isArray(responseBody) ? (responseBody as Record<string, unknown>) : {};
+    const created = trace.createdId ?? (response.status < 300 && request.method.toLowerCase() === 'post' ? [fromBody.uuid, fromBody.id].find((v) => typeof v === 'string') : undefined);
+    const resourceId = names.length > 0 ? (names[names.length - 1] as string) : (created as string | undefined);
+    const holder = resourceId === undefined ? undefined : this.instances?.holderOf(resourceId);
+    const authorization = Object.entries(request.headers ?? {}).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
+    const bearer = authorization && /^bearer\s+(.+)$/i.exec(authorization)?.[1];
+    const body = typeof request.body === 'string' ? json(request.body) ?? request.body : request.body;
+    return {
+      seq: ++this.seq,
+      time: new Date().toISOString(),
+      method: request.method.toUpperCase(),
+      path: request.path,
+      ...(operation && (operation as { iid?: string }).iid ? { operationId: (operation as { iid?: string }).iid as string } : {}),
+      status: response.status,
+      pathParams,
+      ...(resourceId !== undefined ? { resourceId } : {}),
+      ...(holder ? { instance: holder.label, scenario: holder.scenario, slot: holder.slot } : {}),
+      ...(bearer ? { bearer: fingerprint(bearer) } : {}),
+      ...(trace.issuedToken ? { issuedToken: fingerprint(trace.issuedToken) } : {}),
+      ...(body !== undefined ? { requestBody: redact(body) } : {}),
+      ...(responseBody !== undefined ? { responseBody: redact(responseBody) } : {}),
+    };
+  }
+
+  private async respond(request: GatewayRequest, trace: Trace): Promise<GatewayResponse> {
     const method = request.method.toLowerCase();
     const label = `${request.method.toUpperCase()} ${request.path}`;
     if (!METHODS.has(method)) {
@@ -477,6 +536,7 @@ export class Gateway {
     };
 
     const operation = route.operations.find((o) => o.method === method);
+    if (operation) trace.operation = operation;
     const ruled = operation ? await this.ruleResponse(route.spec.name, operations, operation, prismRequest, label) : undefined;
     if (ruled) return ruled;
 
@@ -521,6 +581,7 @@ export class Gateway {
     if (operation && this.tokenOperations.has(operation) && typeof response.body === 'object' && response.body !== null && 'access_token' in response.body) {
       const token = this.tokens.mint();
       this.tokens.add(token);
+      trace.issuedToken = token;
       response = { ...response, body: { ...response.body, access_token: token } };
     }
 
@@ -542,6 +603,7 @@ export class Gateway {
     if (shaped) {
       shaped.commit();
       if (slot && 'createdId' in shaped && shaped.createdId !== undefined) this.instances?.bind(slot, shaped.createdId);
+      if (shaped && 'createdId' in shaped && shaped.createdId !== undefined) trace.createdId = shaped.createdId;
       response = { ...response, body: shaped.body, headers: { ...response.headers, ...absoluteLocation(shaped.headers, request.headers) } };
     }
     return serialize(response);
