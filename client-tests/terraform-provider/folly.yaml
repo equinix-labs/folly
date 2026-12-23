@@ -14,17 +14,4 @@ resources:
       - body: { code: AM, name: Amsterdam, region: EMEA }
       - body: { code: SV, name: Silicon Valley, region: AMER }
 
-  - name: cloud-router
-    collection: POST /fabric/v4/routers
-    onCreate: { state: PROVISIONING }
-    compute:
-      - at: /location
-        lookup: metroCode
-        seeds: metro
-        by: code
-        copy: { region: /region, metroName: /name }
-    lifecycle:
-      PROVISIONING:   { after: { reads: 1 }, to: PROVISIONED }
-      PROVISIONED:    { onUpdate: REPROVISIONING, onDelete: DEPROVISIONING }
-      REPROVISIONING: { after: { reads: 1 }, to: PROVISIONED }
-      DEPROVISIONING: { after: { reads: 1 }, to: DEPROVISIONED }
+scenarios: ./scenarios/cloud-router.yaml

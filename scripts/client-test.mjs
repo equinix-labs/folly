@@ -13,7 +13,7 @@
 //
 // Go modules come from the GOPROXY of the environment.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,9 +79,15 @@ if (cases.length === 0) {
   process.exit(2);
 }
 
-async function startFolly(args) {
+// Folly records each request of a case in recordings/<case>.jsonl. After the case, `folly coverage` reports which steps of the
+// Arazzo workflows that the scenarios implement the case covered. A case whose scenarios implement no workflow prints nothing.
+const recordings = join(dir, 'recordings');
+mkdirSync(recordings, { recursive: true });
+
+async function startFolly(args, recordName) {
   const port = await freePort();
-  const folly = spawn(process.execPath, [join(root, 'dist', 'cli.js'), 'serve', ...args, '--port', String(port)], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const record = join(recordings, `${recordName}.jsonl`);
+  const folly = spawn(process.execPath, [join(root, 'dist', 'cli.js'), 'serve', ...args, '--record', record, '--port', String(port)], { stdio: ['ignore', 'pipe', 'pipe'] });
   const state = { log: '', exited: false };
   folly.stdout.on('data', (c) => (state.log += c));
   folly.stderr.on('data', (c) => (state.log += c));
@@ -92,7 +98,13 @@ async function startFolly(args) {
       else if (state.exited) (clearInterval(timer), done(false));
     }, 100);
   });
-  return { ready, port, folly, state };
+  return { ready, port, folly, state, record };
+}
+
+function reportCoverage(caseName, configFile, record) {
+  const result = spawnSync(process.execPath, [join(root, 'dist', 'cli.js'), 'coverage', '--config', configFile, '--recording', record, '--flows', join(root, 'flows')], { encoding: 'utf8' });
+  if (result.status !== 0) console.error(`\n--- coverage (case ${caseName}) failed ---\n${result.stderr}`);
+  else if (result.stdout.trim()) console.log(`\n--- Arazzo coverage (case ${caseName}) ---\n${result.stdout.trim()}${result.stderr.trim() ? `\n${result.stderr.trim()}` : ''}`);
 }
 
 async function runAcceptance() {
@@ -111,7 +123,7 @@ async function runAcceptance() {
   for (const caseName of names) {
     const c = all[caseName];
     console.log(`\n=== acceptance case: ${caseName} (${c.config}, expect ${c.expect}) tests: ${tests.join(', ')}`);
-    const { ready, port, folly, state } = await startFolly(['--config', join(dir, c.config)]);
+    const { ready, port, folly, state, record } = await startFolly(['--config', join(dir, c.config)], `acceptance.${caseName}`);
     if (!ready) {
       console.error(`Folly did not start:\n${state.log}`);
       failed++;
@@ -138,6 +150,7 @@ async function runAcceptance() {
     }
     const code = await new Promise((done) => test.on('exit', (x) => done(x ?? 1)));
     folly.kill('SIGTERM');
+    reportCoverage(`acceptance ${caseName}`, join(dir, c.config), record);
 
     // The steps that the scenarios answered, in order. A step that keeps waiting shows how a loop ran.
     const trace = state.log
@@ -159,7 +172,7 @@ async function runAcceptance() {
 
 async function runCase({ name: caseName, file }) {
   console.log(`\n=== case: ${caseName} (${file})`);
-  const { ready, port, folly, state } = await startFolly(['--config', join(dir, file)]);
+  const { ready, port, folly, state, record } = await startFolly(['--config', join(dir, file)], caseName);
   if (!ready) {
     console.error(`Folly did not start:\n${state.log}`);
     return 1;
@@ -171,6 +184,7 @@ async function runCase({ name: caseName, file }) {
   });
   const code = await new Promise((done) => test.on('exit', (c) => done(c ?? 1)));
   folly.kill('SIGTERM');
+  reportCoverage(caseName, join(dir, file), record);
   if (code !== 0) console.error(`\n--- Folly log (case ${caseName}) ---\n${state.log}`);
   return code;
 }

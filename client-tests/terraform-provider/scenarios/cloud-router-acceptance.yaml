@@ -1,0 +1,18 @@
+# The mocks for the create, rename, and destroy of one router, with the refreshes of the test framework (TestAccCloudRouterCreateOnlyRequiredParameters_PFCR).
+name: cloud-router-acceptance
+implements: terraformAcceptanceCycle
+resources:
+  router:
+    collection: POST /fabric/v4/routers
+    onCreate: { state: PROVISIONING }
+    compute:
+      - at: /location
+        lookup: metroCode
+        seeds: metro
+        by: code
+        copy: { region: /region, metroName: /name }
+    lifecycle:
+      PROVISIONING:   { after: { reads: 1 }, to: PROVISIONED }
+      PROVISIONED:    { onUpdate: REPROVISIONING, onDelete: DEPROVISIONING }
+      REPROVISIONING: { after: { reads: 1 }, to: PROVISIONED }
+      DEPROVISIONING: { after: { reads: 1 }, to: DEPROVISIONED }

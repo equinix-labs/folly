@@ -46,6 +46,8 @@ export interface ScenarioDef {
   /** In the order of the file. The first slot is the one that starts an instance. */
   slots: ScenarioSlot[];
   lists: ListRule[];
+  /** The ids of the Arazzo workflows that the scenario follows. The coverage analysis reports how much of each workflow the exchanges of the scenario covered. */
+  implements: string[];
 }
 
 export function parseScenarioFile(text: string, file: string): ScenarioDef {
@@ -57,10 +59,12 @@ export function parseScenarioFile(text: string, file: string): ScenarioDef {
     throw new ScenarioError(`${file} is not valid YAML: ${(e as Error).message}`);
   }
   if (!isObj(raw)) throw new ScenarioError(`${file} must be a YAML mapping`);
-  for (const k of Object.keys(raw)) if (!['name', 'resources', 'lists'].includes(k)) problems.push(`unknown key "${k}"`);
+  for (const k of Object.keys(raw)) if (!['name', 'implements', 'resources', 'lists'].includes(k)) problems.push(`unknown key "${k}"`);
   const name = typeof raw.name === 'string' && /^[A-Za-z0-9_-]+$/.test(raw.name) ? raw.name : undefined;
   if (!name) problems.push('"name" is required and may contain letters, digits, "_" and "-"');
 
+  const claimed = raw.implements === undefined ? [] : Array.isArray(raw.implements) ? raw.implements : [raw.implements];
+  if (!claimed.every((v) => typeof v === 'string' && v !== '')) problems.push('"implements" must be a workflow id, or a list of workflow ids');
   const slots: ScenarioSlot[] = [];
   if (!isObj(raw.resources) || Object.keys(raw.resources).length === 0) problems.push('"resources" must be a mapping with at least one slot (a name that you choose, and the resource that goes in it)');
   for (const [slotName, def] of Object.entries(isObj(raw.resources) ? raw.resources : {})) {
@@ -117,7 +121,7 @@ export function parseScenarioFile(text: string, file: string): ScenarioDef {
     }
   }
   if (problems.length) throw new ScenarioError(`${file} is not a valid scenario file`, problems);
-  return { name: name as string, file, slots, lists };
+  return { name: name as string, file, slots, lists, implements: claimed.filter((v): v is string => typeof v === 'string') };
 }
 
 function parseSlotFaults(where: string, raw: unknown, problems: string[]): SlotFault[] {

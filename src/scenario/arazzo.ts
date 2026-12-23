@@ -1,3 +1,5 @@
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { extname, join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ScenarioError } from './errors.js';
 import { parseCondition, parseValue } from './expressions.js';
@@ -41,6 +43,16 @@ export interface ArazzoDoc {
   /** Source description name to URL. */
   sources: Record<string, string>;
   workflows: Map<string, Workflow>;
+  /** What a tolerant read skipped. Always empty after a strict read. */
+  warnings: string[];
+}
+
+export interface ParseOptions {
+  /**
+   * Skip what Folly does not support and report it in `warnings`, instead of throwing. The coverage analysis reads only the steps,
+   * the operations, the path parameters, and the outputs, so it does not need the features that a flow engine would need.
+   */
+  tolerant?: boolean;
 }
 
 type Obj = Record<string, unknown>;
@@ -53,12 +65,14 @@ function compilePayload(raw: unknown): Payload {
 }
 
 /**
- * Read the part of Arazzo 1.0 that Folly supports. A document that uses anything else is an error
- * that names the feature, because Folly cannot mock a flow that it does not understand.
+ * Read the part of Arazzo 1.0 that Folly supports. A strict read (the default) throws an error that names each feature
+ * that Folly does not support. A tolerant read skips the feature and adds a warning. It still throws when the document has no workflow.
  */
-export function parseArazzo(text: string, path: string): ArazzoDoc {
+export function parseArazzo(text: string, path: string, options: ParseOptions = {}): ArazzoDoc {
   const problems: string[] = [];
-  const bad = (where: string, message: string) => problems.push(`${where}: ${message}`);
+  const warnings: string[] = [];
+  const tolerant = options.tolerant === true;
+  const bad = (where: string, message: string) => (tolerant ? warnings : problems).push(`${where}: ${message}`);
 
   let raw: unknown;
   try {
@@ -128,7 +142,11 @@ export function parseArazzo(text: string, path: string): ArazzoDoc {
         const m = /^\$workflows\.(.+)$/.exec(s.workflowId);
         if (m) step.workflowId = m[1] as string;
         else bad(where, `workflowId "${s.workflowId}" must look like $workflows.<workflowId>`);
-      } else bad(where, 'needs an operationId or a workflowId (operationPath is not supported)');
+      } else {
+        bad(where, 'needs an operationId or a workflowId (operationPath is not supported)');
+        if (tolerant) continue;
+      }
+      if (tolerant && !step.operation && step.workflowId === undefined) continue;
 
       for (const [pi, p] of (Array.isArray(s.parameters) ? s.parameters : []).entries()) {
         if (!isObj(p) || typeof p.name !== 'string') {
@@ -165,7 +183,27 @@ export function parseArazzo(text: string, path: string): ArazzoDoc {
     }
     workflows.set(wf, { workflowId: wf, steps, outputs: parseOutputs(`${wf}.outputs`, w.outputs) });
   }
-  if (workflows.size === 0) bad(path, 'has no workflows');
+  if (workflows.size === 0) problems.push(`${path}: has no workflows`);
   if (problems.length) throw new ScenarioError(`${path} uses Arazzo features that Folly cannot mock`, problems);
-  return { path, sources, workflows };
+  return { path, sources, workflows, warnings };
+}
+
+/** Read Arazzo files. A directory gives every `.arazzo.yaml` file in it, and in its folders. */
+export async function loadArazzoDocs(paths: string[], options: ParseOptions = {}): Promise<ArazzoDoc[]> {
+  const files: string[] = [];
+  const collect = async (path: string): Promise<void> => {
+    let info;
+    try {
+      info = await stat(path);
+    } catch {
+      throw new ScenarioError(`Cannot read the Arazzo path ${path}`);
+    }
+    if (!info.isDirectory()) files.push(path);
+    else for (const name of (await readdir(path)).sort()) {
+      const full = join(path, name);
+      if ((await stat(full)).isDirectory() || (name.endsWith('.arazzo.yaml') && extname(name) === '.yaml')) await collect(full);
+    }
+  };
+  for (const path of paths) await collect(path);
+  return Promise.all(files.map(async (f) => parseArazzo(await readFile(f, 'utf8'), f, options)));
 }

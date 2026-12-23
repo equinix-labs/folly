@@ -1,0 +1,18 @@
+# The mocks for the create, rename, and delete of one router (TestCloudRouterLifecycle).
+name: cloud-router
+implements: cloudRouterLifecycle
+resources:
+  router:
+    collection: POST /fabric/v4/routers
+    onCreate: { state: PROVISIONING }
+    compute:
+      - at: /location
+        lookup: metroCode
+        seeds: metro
+        by: code
+        copy: { region: /region, metroName: /name }
+    lifecycle:
+      PROVISIONING:   { after: { reads: 1 }, to: PROVISIONED }
+      PROVISIONED:    { onUpdate: REPROVISIONING, onDelete: DEPROVISIONING }
+      REPROVISIONING: { after: { reads: 1 }, to: PROVISIONED }
+      DEPROVISIONING: { after: { reads: 1 }, to: DEPROVISIONED }
