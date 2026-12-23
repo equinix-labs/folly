@@ -29,6 +29,41 @@ ${steps}`;
     expect(() => parseArazzo(doc(steps), 'x.yaml')).toThrow(message);
   });
 
+  it('skips what Folly does not support, and reports it, in a tolerant read', () => {
+    const text = doc(
+      `      - stepId: a
+        operationId: $sourceDescriptions.api.op
+        parameters:
+          - { name: id, in: path, value: $url }
+          - { name: other, in: path, value: $inputs.x }
+        successCriteria:
+          - condition: $statusCode >= 200
+          - condition: $statusCode == 200
+        onSuccess:
+          - { name: e, type: end }
+        onFailure:
+          - { name: g, type: goto, stepId: a }
+      - stepId: b
+        operationPath: "{$sourceDescriptions.api.url}#/paths/~1x/get"
+      - stepId: c
+        operationId: $sourceDescriptions.api.other
+`,
+      '    successActions: []\n',
+    );
+    expect(() => parseArazzo(text, 'x.yaml')).toThrow(/cannot mock/);
+    const d = parseArazzo(text, 'x.yaml', { tolerant: true });
+    const steps = d.workflows.get('w')?.steps ?? [];
+    expect(steps.map((s) => s.stepId)).toEqual(['a', 'c']); // b has no operation that the analysis can match
+    expect(steps[0]?.parameters.map((p) => p.name)).toEqual(['other']);
+    expect(steps[0]?.success).toHaveLength(1);
+    expect(d.warnings.length).toBeGreaterThanOrEqual(6);
+    expect(d.warnings.join('\n')).toMatch(/successActions[\s\S]*\$url[\s\S]*>=[\s\S]*onSuccess[\s\S]*goto[\s\S]*operationPath/);
+  });
+
+  it('still rejects a document with no workflow in a tolerant read', () => {
+    expect(() => parseArazzo('arazzo: 1.0.1\nworkflows: []', 'x.yaml', { tolerant: true })).toThrow(/has no workflows/);
+  });
+
   it('rejects a document that is not Arazzo', () => {
     expect(() => parseArazzo('openapi: 3.0.3', 'x.yaml')).toThrow(/not an Arazzo document/);
   });

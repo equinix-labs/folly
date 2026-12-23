@@ -102,7 +102,8 @@ async function main(argv: string[]): Promise<number> {
     if (command === 'coverage') {
       if (!values.config || !values.recording) throw new ScenarioError('coverage needs --config <file> and --recording <file>');
       const config = await loadConfig(values.config);
-      const docs = await loadArazzoDocs(values.flows.split(',').filter(Boolean));
+      const docs = await loadArazzoDocs(values.flows.split(',').filter(Boolean), { tolerant: true });
+      for (const d of docs) for (const w of d.warnings) console.error(`warning: ${d.path}: ${w}`);
       const exchanges = parseRecording(await readFile(values.recording, 'utf8'), values.recording);
       const report = analyze(docs, config.scenarioFiles, exchanges);
       console.log(values.json ? JSON.stringify(report, null, 2) : renderReport(report));
