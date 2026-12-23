@@ -238,7 +238,6 @@ describe('loading scenario files', () => {
     await writeFile(join(dir, 'root.yaml'), `specs: ${process.cwd()}/test/fixtures\nscenarios: ./scenarios\n`);
     const config = await loadConfig(join(dir, 'root.yaml'));
     expect(config.scenarioFiles.map((f) => f.name)).toEqual(['ok', 'stuck']);
-    expect(config.flows).toEqual([]);
   });
 
   it('refuses two files with the same scenario name', async () => {
@@ -248,12 +247,10 @@ describe('loading scenario files', () => {
     await expect(loadScenarioFiles([dir])).rejects.toThrow(/scenario name "ok" is in/);
   });
 
-  it('warns once when "scenarios" is the old list of flows, and accepts "flows"', async () => {
-    const old = parseConfig('scenarios:\n  - name: a\n    flow: f.yaml\n    workflow: w\n', FILE);
-    expect(old.flows).toHaveLength(1);
-    expect(old.deprecated[0]).toMatch(/Rename the key to "flows"/);
-    const now = parseConfig('flows:\n  - name: a\n    flow: f.yaml\n    workflow: w\n', FILE);
-    expect(now.flows).toHaveLength(1);
-    expect(now.deprecated).toEqual([]);
+  it.each([
+    ['a "flows" key', 'flows:\n  - name: a\n    flow: f.yaml\n    workflow: w\n'],
+    ['"scenarios" as a list of flows', 'scenarios:\n  - name: a\n    flow: f.yaml\n    workflow: w\n'],
+  ])('refuses %s, because Folly no longer replays Arazzo flows', (_label, text) => {
+    expect(() => parseConfig(text, FILE)).toThrow(/no longer replays Arazzo flows/);
   });
 });

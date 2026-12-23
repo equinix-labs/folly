@@ -9,17 +9,18 @@ This file tracks the plan, the Prism behavior that the design relies on, and ope
 | 0. Prism check (done) | Run Prism as a library on `fabricv4` and `accesstokenv1`. Record the behavior that the design relies on. | `test/prism-behavior.test.ts` passes. |
 | 1. Spec store (done) | `folly sync`, lockfile, offline start. | A cold start loads the specs without network access. |
 | 2. Gateway (done) | Router, Prism validation, `folly serve`. | Any catalog endpoint returns a response from the spec examples. |
-| 3. Scenario engine (done) | Load the flows, build the state machine, apply the supported criteria, loops (count and time), outputs, and the `auth` binding. | `authenticate` and `cloudRouterLifecycle` run as two scenarios, and the token call can come at any time. |
-| 4. Failure outcomes (done) | `outcome: failure`, `failAt`, `failWith`. | A test fails at each step of `cloudRouterLifecycle`. |
+| 3. Scenario engine (removed 2026-12-22) | Load the flows, build the state machine, apply the supported criteria, loops (count and time), outputs, and the `auth` binding. | `authenticate` and `cloudRouterLifecycle` run as two scenarios, and the token call can come at any time. |
+| 4. Failure outcomes (removed 2026-12-22) | `outcome: failure`, `failAt`, `failWith`. | A test fails at each step of `cloudRouterLifecycle`. |
 | 5. Client test (done for one acceptance test) | Run the Terraform provider against Folly. Done: the provider functions (`client-tests/terraform-provider`: success, create fails, update fails) and the upstream acceptance test `TestAccCloudRouterCreateOnlyRequiredParameters_PFCR` with scenarios, in the success outcome and in two failure outcomes. Not done: the other Cloud Router acceptance tests (see "Terraform acceptance tests"). | The upstream Cloud Router acceptance tests pass in the success outcome. |
 | 6. Resource state (done) | A per-run store of the resources that Folly created, so that responses stay consistent (see "Resource state" below). | Two creates return different ids, and a read returns the values of the create call. |
 | 7. Resource state machines (done, prototype) | `resources` entries in the configuration: states that change after reads, `onCreate` values, `onUpdate`, `onDelete`, `gone`, a 404 for a create under a missing parent, and computed values (`compute`). A request that no scenario accepts goes to the store. | A resource moves through its states without an Arazzo workflow. |
 | 8. Tokens, fixed responses, and faults (done, prototype) | `tokens`, `requireToken`, `fixed`. | A client gets a token without an `auth` scenario. |
 | 9. Seeds and list rules (done, prototype) | `seed`, `lists`, `key`, and `path` in `match`. List and search responses are made from the store. `fixed` logs a deprecation warning. | A seeded account list passes on the real Network Edge spec. |
 | 10. Scenario files (done, prototype) | A root file names a directory of scenario files. Slots, instances, `when` with references, per-slot lifecycles, scenario list rules, `faults` in slots (`on`, `status`, `when`, `skip`, `times`), and `after: { duration }` in lifecycles. The old `scenarios:` list of Arazzo flows is now `flows:` (the old key still works and logs a deprecation `warn`). | Two instances of two scenarios with different lifecycles run at the same time. |
-| 11. Package | Dockerfile (InfoSec base image), CI, usage guide. | The image builds and passes the tests in CI. |
+| 11. Coverage analysis (planned) | Record the exchanges, let a scenario say which Arazzo flow it follows (`implements`), and report how many steps of each flow the tests covered. Reuses `src/scenario/arazzo.ts` and `src/scenario/expressions.ts`. | A report lists the covered and uncovered steps of each claimed flow. |
+| 12. Package | Dockerfile (InfoSec base image), CI, usage guide. | The image builds and passes the tests in CI. |
 
-Direction: direct configuration (phases 7 to 10) is the main way to set up Folly. Arazzo describes a client and Folly is a server, so flow support (phases 3 and 4, and the runs below) can be deprecated or removed. The client tests still use scenarios. Before Folly removes them, the state machines must cover what those tests need: the order of calls, polling loops, and failure at a chosen step.
+Direction: direct configuration (phases 7 to 10) is the only way to set up Folly. On 2026-12-22 Folly stopped replaying Arazzo flows: the `flows` key, and `scenarios` as a list of flows, are errors. The flow engine (`engine.ts`, `plan.ts`, `runner.ts`) is deleted. The Arazzo parser and the expression evaluator stay, and the flows in `flows/` stay, for the coverage analysis in phase 11. The old code is in the git history before that change. Phases 3 and 4, the sections on acceptance tests with scenarios, and the section "Runs of a flow" are history.
 
 Self-test option: Redocly Respect runs an Arazzo workflow as a client. Folly can serve the same workflow, and Respect can call it.
 
@@ -70,18 +71,9 @@ Two behaviors came from this work:
 - **A delete keeps the resource readable.** The provider waits for the state `DEPROVISIONED` after a delete, and it treats a 404 as an error. The store now sets the deleted state that the spec lists (`state` or `status` with a value such as `DEPROVISIONED`, `DELETED`, or `CANCELLED`) and keeps the resource readable. 26 of the 48 resource types have such a value. A type without one still gets a 404 after a delete.
 - **Server-computed values are missing.** Anything that the real API computes and the request does not carry (the region of a metro, for example) has the value of the spec example. Options: a small reference data file (for example `metros`), or rules in the configuration that set values when a condition on the request holds.
 
-## Runs of a flow (the old scenario)
+## Runs of a flow (removed)
 
-Implemented in `src/scenario/runner.ts` (`Scenario`, `Run`) and `src/scenario/engine.ts` (`route`). A `Scenario` is a template with static analysis (loops, failure, token step). A `Run` holds the state of one execution: the plan, the position, and the loop counters. Routing of a request:
-
-1. A run that expects the request gets it (`Scenario.accepts`: the operation of the current step, and no mismatch with the values that the flow knows, which include the ids from earlier steps).
-2. A request that is the first step of a workflow starts a run of the scenario that satisfies `match` (the first one in the configuration order).
-3. A read that no run expects goes to the store, in a scenario with `tolerantReads`.
-4. Anything else gets a 422. With one active run Folly gives the message of that run. Otherwise it lists what each run expects.
-
-A run is kept after the first request that moves it on, and removed when it finishes. A request that does not move a new run on (an invalid request, a failure outcome at the first step) leaves no run, so a failing create fails each time.
-
-A scenario is checked at startup: a step after the first must have a path parameter that is not a literal, because the id in the path is what ties a request to its run. A scenario with more than one run per resource type is the case that `match` is for. There is no limit on the number of runs.
+Folly used to replay an Arazzo workflow for one test: a `Run` kept the position in the plan and the loop counters, and a request that no run expected got a 422. This code (`runner.ts`, `engine.ts`, `plan.ts`) was removed on 2026-12-22. Read it in the git history if you need the details.
 
 ## Scenario files and instances
 
@@ -143,7 +135,7 @@ Provider tests that run against Folly with scenarios (provider `main`, plugin-te
 - Should Folly accept a list of resources that exist when it starts (a file), for tests that read before they create?
 - A failure outcome of a scenario fails the step every time. A fault of a slot with `skip` and `times` is temporary. Should a flow get the same option, or do flows go away?
 - A failure response (a scenario outcome or a fault) is the spec example for the status code. These examples do not describe the real cause, and some operations document no useful failure status. Should a fault be able to set the failure body?
-- Should Folly deprecate and remove Arazzo scenarios? `tolerantReads` already works around the strict order (a request that is not the next step gets a 422). State machines do not have this problem, because they accept calls in any order.
+- Folly no longer replays Arazzo scenarios (removed 2026-12-22). State machines accept calls in any order, so Folly does not check the order of the calls of a client. The coverage analysis (phase 11) is the planned way to measure what a test did.
 - Should an example that violates its own schema stay a warning (Prism behavior, the current choice), or should `folly serve` fail those responses? A failure would make about 11% of the catalog operations unusable until the spec is fixed. A spec audit command (`folly audit`) could list the affected operations.
 - Whether Prism's `dynamic: true` mode or the `exampleKey` option is useful for bodies without examples.
 - Failure cases that the provider handles on purpose. Example: the delete call returns error `EQ-3040055`, and the provider ignores it. Add these as named failure scenarios later.

@@ -1,5 +1,5 @@
 import type { IHttpOperation } from './prism.js';
-import type { MatchRule } from './scenario/runner.js';
+import type { MatchRule } from './match.js';
 
 /** A method and a path template of the spec, for example `PUT /fabric/v4/serviceProfiles/{uuid}`. */
 export interface OperationRef {

@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "license": "MIT",
-  "description": "Mock Equinix API driven by Arazzo workflows, with Prism validation",
+  "description": "Mock Equinix API: Prism validation, a resource store, and resource state machines",
   "type": "module",
   "engines": {
     "node": ">=22"

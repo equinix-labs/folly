@@ -5,29 +5,9 @@ import { ScenarioError } from './errors.js';
 import { parseOperationRef, refText } from '../mock-rules.js';
 import type { FixedResponse, ListRule, OperationRef, SeedItem } from '../mock-rules.js';
 import type { ComputeRule, ResourceBehavior, StateRule } from '../state/behavior.js';
-import type { LoopConfig, MatchRule } from './runner.js';
+import type { MatchRule } from '../match.js';
 import { loadScenarioFiles } from '../instances/files.js';
 import type { ScenarioDef } from '../instances/files.js';
-
-export interface ScenarioConfig {
-  name: string;
-  /** Absolute path of the Arazzo document. */
-  flow: string;
-  workflow: string;
-  /** The name of the scenario that issues the tokens for this scenario. */
-  auth?: string;
-  inputs: Record<string, unknown>;
-  outcome: 'success' | 'failure';
-  /** For a failure outcome: the step (`<workflowId>.<stepId>`) that fails. */
-  failAt?: string;
-  /** For a failure outcome: the status code of the failure response. */
-  failWith?: number;
-  loops: Record<string, LoopConfig>;
-  /** Answer a read that is not the next step from the store (default: false). */
-  tolerantReads?: boolean;
-  /** Which create request starts a run of this scenario. */
-  match?: MatchRule;
-}
 
 export interface FollyConfig {
   file: string;
@@ -35,8 +15,6 @@ export interface FollyConfig {
   specs?: string;
   /** Keep the resources that clients create (default: true). */
   stateful?: boolean;
-  /** Arazzo flows that Folly replays (the old kind of scenario). */
-  flows: ScenarioConfig[];
   /** Files and directories of scenario files, relative to the configuration file, as absolute paths. */
   scenarioPaths: string[];
   /** The scenario files that `loadConfig` read from `scenarioPaths`. */
@@ -52,6 +30,9 @@ export interface FollyConfig {
   /** Every request except a token request needs a bearer token that Folly issued (default: false). */
   requireToken?: boolean;
 }
+
+const REMOVED_FLOWS =
+  'config: Folly no longer replays Arazzo flows, so "flows" and a list of flows in "scenarios" are removed. Describe the resources with "resources", and the tests with scenario files ("scenarios" is a path).';
 
 const UNITS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
 
@@ -77,91 +58,19 @@ export function parseConfig(text: string, file: string): FollyConfig {
   const unknownKeys = (where: string, o: Obj, allowed: string[]) => {
     for (const k of Object.keys(o)) if (!allowed.includes(k)) problems.push(`${where}: unknown key "${k}"`);
   };
-  unknownKeys('config', raw, ['specs', 'stateful', 'flows', 'scenarios', 'resources', 'fixed', 'tokens', 'requireToken']);
+  if (raw.flows !== undefined) problems.push(REMOVED_FLOWS);
+  unknownKeys('config', raw, ['specs', 'stateful', 'scenarios', 'resources', 'fixed', 'tokens', 'requireToken', 'flows']);
   if (raw.stateful !== undefined && typeof raw.stateful !== 'boolean') problems.push('config: "stateful" must be true or false');
 
   const base = dirname(file);
-  const scenarios: ScenarioConfig[] = [];
-  const names = new Set<string>();
-  // `scenarios` is a path (or a list of paths) of scenario files. A list of mappings is the old form of `flows`.
   const deprecated: string[] = [];
   const scenarioPaths: string[] = [];
-  let flowList: unknown[] = [];
-  let flowKey = 'flows';
-  if (raw.flows !== undefined && !Array.isArray(raw.flows)) problems.push('config: "flows" must be a list');
-  if (Array.isArray(raw.flows)) flowList = raw.flows;
+  // `scenarios` is a path (or a list of paths) of scenario files. A list of mappings was the old way to configure Arazzo flows.
   const given = raw.scenarios;
   if (typeof given === 'string') scenarioPaths.push(resolve(base, given));
   else if (Array.isArray(given) && given.every((v) => typeof v === 'string')) scenarioPaths.push(...given.map((v) => resolve(base, v as string)));
-  else if (Array.isArray(given) && given.every((v) => isObj(v))) {
-    if (raw.flows !== undefined) problems.push('config: "scenarios" is the old name of "flows". Use "flows" only');
-    else {
-      flowList = given;
-      flowKey = 'scenarios';
-      deprecated.push('"scenarios" as a list of Arazzo flows is deprecated. Rename the key to "flows". "scenarios" is now the path of a directory of scenario files.');
-    }
-  } else if (given !== undefined) problems.push('config: "scenarios" must be a path (or a list of paths) of scenario files and directories');
-  for (const [i, s] of flowList.entries()) {
-    const where = `${flowKey}[${i}]`;
-    if (!isObj(s)) {
-      problems.push(`${where}: must be a mapping`);
-      continue;
-    }
-    unknownKeys(where, s, ['name', 'flow', 'workflow', 'auth', 'inputs', 'outcome', 'failAt', 'failWith', 'loops', 'tolerantReads', 'match']);
-    const str = (k: string) => (typeof s[k] === 'string' && s[k] !== '' ? (s[k] as string) : undefined);
-    const name = str('name');
-    const flow = str('flow');
-    const workflow = str('workflow');
-    if (!name || !/^[A-Za-z0-9_-]+$/.test(name)) problems.push(`${where}: "name" is required and may contain letters, digits, "_" and "-"`);
-    else if (names.has(name)) problems.push(`${where}: the name "${name}" is used twice`);
-    else names.add(name);
-    if (!flow) problems.push(`${where}: "flow" is required`);
-    if (!workflow) problems.push(`${where}: "workflow" is required`);
-
-    const outcome = s.outcome ?? 'success';
-    if (outcome !== 'success' && outcome !== 'failure') problems.push(`${where}: outcome must be "success" or "failure"`);
-    const failAt = str('failAt');
-    if (s.failAt !== undefined && failAt === undefined) problems.push(`${where}: "failAt" must be a step name such as provisionCloudRouter.createRouter`);
-    if (s.failWith !== undefined && !(typeof s.failWith === 'number' && Number.isInteger(s.failWith) && s.failWith >= 400 && s.failWith <= 599)) {
-      problems.push(`${where}: "failWith" must be a status code from 400 to 599`);
-    }
-    if (outcome !== 'failure' && (s.failAt !== undefined || s.failWith !== undefined)) problems.push(`${where}: "failAt" and "failWith" need "outcome: failure"`);
-
-    const loops: Record<string, LoopConfig> = {};
-    if (s.loops !== undefined && !isObj(s.loops)) problems.push(`${where}.loops: must be a mapping`);
-    for (const [key, v] of Object.entries(isObj(s.loops) ? s.loops : {})) {
-      const lw = `${where}.loops.${key}`;
-      if (!isObj(v) || Object.keys(v).length !== 1) {
-        problems.push(`${lw}: use exactly one of "iterations" or "duration"`);
-      } else if (typeof v.iterations === 'number' && Number.isInteger(v.iterations) && v.iterations >= 0) {
-        loops[key] = { iterations: v.iterations };
-      } else if (typeof v.duration === 'string') {
-        try {
-          loops[key] = { durationMs: parseDuration(v.duration) };
-        } catch (e) {
-          problems.push(`${lw}: ${(e as Error).message}`);
-        }
-      } else problems.push(`${lw}: "iterations" must be a whole number of 0 or more, and "duration" must be a string such as 90s`);
-    }
-    const match = parseMatch(`${where}.match`, s.match, problems);
-    if (s.tolerantReads !== undefined && typeof s.tolerantReads !== 'boolean') problems.push(`${where}: "tolerantReads" must be true or false`);
-    if (s.inputs !== undefined && !isObj(s.inputs)) problems.push(`${where}.inputs: must be a mapping`);
-    if (name && flow && workflow) {
-      scenarios.push({
-        name,
-        flow: resolve(base, flow),
-        workflow,
-        ...(str('auth') ? { auth: str('auth') as string } : {}),
-        inputs: isObj(s.inputs) ? s.inputs : {},
-        outcome: outcome === 'failure' ? 'failure' : 'success',
-        ...(s.tolerantReads === true ? { tolerantReads: true } : {}),
-        ...(match && Object.keys(match).length ? { match } : {}),
-        ...(failAt ? { failAt } : {}),
-        ...(typeof s.failWith === 'number' ? { failWith: s.failWith } : {}),
-        loops,
-      });
-    }
-  }
+  else if (Array.isArray(given) && given.some((v) => isObj(v))) problems.push(REMOVED_FLOWS);
+  else if (given !== undefined) problems.push('config: "scenarios" must be a path (or a list of paths) of scenario files and directories');
   if (typeof raw.specs !== 'undefined' && typeof raw.specs !== 'string') problems.push('config: "specs" must be a string');
   const resources = parseResources(raw.resources, problems);
   const fixed = parseFixed(raw.fixed, problems);
@@ -172,7 +81,6 @@ export function parseConfig(text: string, file: string): FollyConfig {
     file,
     ...(typeof raw.specs === 'string' ? { specs: resolve(base, raw.specs) } : {}),
     ...(typeof raw.stateful === 'boolean' ? { stateful: raw.stateful } : {}),
-    flows: scenarios,
     scenarioPaths,
     scenarioFiles: [],
     deprecated,

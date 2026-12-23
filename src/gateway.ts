@@ -7,8 +7,8 @@ import type { FixedResponse, ListRule, OperationRef } from './mock-rules.js';
 import { createPrism, defaultPrismConfig, loadOperations, validateResponse } from './prism.js';
 import type { IHttpOperation, IHttpRequest } from './prism.js';
 import type { FollyConfig } from './scenario/config.js';
-import { ScenarioEngine } from './scenario/engine.js';
-import { TokenStore, matchProblems } from './scenario/runner.js';
+import { matchProblems } from './match.js';
+import { TokenStore } from './tokens.js';
 import { findListPointer, fillList } from './state/lists.js';
 import type { ResourceBehavior } from './state/behavior.js';
 import { Instances } from './instances/instances.js';
@@ -121,7 +121,6 @@ export class Gateway {
   private readonly fixed = new Map<string, FixedResponse>();
   private readonly lists = new Map<string, ActiveLists>();
 
-  private engine?: ScenarioEngine;
   private instances?: Instances;
   private store?: ResourceStore;
 
@@ -239,22 +238,6 @@ export class Gateway {
         for (const rule of scenario.lists) await gateway.checkList(`scenario "${scenario.name}" list "${rule.name}"`, rule, operationsByName);
       }
       gateway.instances = new Instances(options.config.scenarioFiles, gateway.store, log);
-    }
-    if (options.config?.flows.length) {
-      gateway.engine = await ScenarioEngine.create(
-        options.config,
-        {
-          specs,
-          operationsOf: (name) => operationsByName.get(name) ?? [],
-          mock: (specName, request, code) =>
-            gateway.prism.request(operationsByName.get(specName) ?? [], request, { ...defaultPrismConfig, mock: { dynamic: false, code } }),
-          remember: (specName, op, request, response, sets) => gateway.store?.remember(specName, op, request, response, sets),
-          lifecycle: (specName, op) => gateway.store?.usesBehavior(specName, op) ?? false,
-          shape: (specName, op, request, response, violations) => gateway.store?.shape(specName, op, request, response, { scenario: true, violations }),
-        },
-        log,
-        options.now,
-      );
     }
     return gateway;
   }
@@ -502,13 +485,6 @@ export class Gateway {
     const failed = operation ? await this.faultResponse(route.spec.name, operations, operation, prismRequest, slot, label) : undefined;
     if (failed) return failed;
 
-    const routed = operation ? await this.engine?.route(route.spec.name, operation, prismRequest) : undefined;
-    if (routed?.response) {
-      this.log('info', `${label} -> ${routed.response.status} (scenario ${routed.scenario})`);
-      return routed.response;
-    }
-    // Otherwise no scenario uses the operation, or the scenario leaves the request (a tolerated read) to the plain path below.
-
     const listed = operation ? await this.listResponse(route.spec.name, operations, operation, prismRequest, label) : undefined;
     if (listed) return listed;
 
@@ -551,7 +527,6 @@ export class Gateway {
     // Resources of this run: a create makes a new resource, and a read, an update, and a delete use it.
     const shaped = operation
       ? this.store?.shape(route.spec.name, operation, prismRequest, response, {
-          scenario: false,
           ...(slot ? { behavior: slot.slot.behavior } : {}),
           violations: (body) => validateResponse(operation, { ...response, body }).length,
         })

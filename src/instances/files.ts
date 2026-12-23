@@ -5,7 +5,7 @@ import { parse as parseYaml } from 'yaml';
 import type { ListRule } from '../mock-rules.js';
 import { ScenarioError } from '../scenario/errors.js';
 import { parseLists, parseMatch, parseResources } from '../scenario/config.js';
-import type { MatchRule } from '../scenario/runner.js';
+import type { MatchRule } from '../match.js';
 import type { ResourceBehavior } from '../state/behavior.js';
 
 type Obj = Record<string, unknown>;

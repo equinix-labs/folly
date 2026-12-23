@@ -179,12 +179,6 @@ describe('"fixed" is deprecated', () => {
   });
 });
 
-describe('"path" in a match rule', () => {
-  it('is not allowed in the match rule of a flow', () => {
-    expect(() => parseConfig('flows:\n  - name: a\n    flow: f.yaml\n    workflow: w\n    match: { path: { id: x } }\n', FILE)).toThrow(/"path" is not allowed/);
-  });
-});
-
 describe('a collection with no path for one resource (collection with key)', () => {
   const N1 = '44444444-4444-4444-8444-444444444444';
   const notes = `

@@ -62,11 +62,6 @@ export type ShapeResult =
   | { invalid: string };
 
 export interface ShapeOptions {
-  /**
-   * The request belongs to a scenario. The flow decides what exists, so a read or a change of a
-   * resource that Folly does not know gets the body from the spec example.
-   */
-  scenario: boolean;
   /** For a create: the lifecycle of the scenario slot that takes the new resource. It replaces the lifecycle of the collection. */
   behavior?: ResourceBehavior;
   /** The number of schema violations in a response body. */
@@ -391,21 +386,6 @@ export class ResourceStore {
     return typeof old === 'string' && old.length > 3 ? randomLike(old) : `${kind.idParam}-${this.counter++}`;
   }
 
-  /**
-   * Keep the values that a scenario set in a response (for example `state`) on the stored resource,
-   * so that a later read returns them. `id` is the id of the resource, or undefined to take it from the path.
-   */
-  remember(spec: string, op: IHttpOperation, request: IHttpRequest, response: IHttpResponse, sets: Array<{ pointer: string; value: unknown }>): void {
-    const found = this.roleOf(spec, op);
-    if (!found || sets.length === 0) return;
-    const { kind, role } = found;
-    const fromBody = isObj(response.body) ? response.body[kind.createIdProperty ?? (kind.idProperty as string)] : undefined;
-    const id = role === 'create' ? fromBody : extractPathParams(op.path, request.url.path)[kind.idParam];
-    const resource = id === undefined ? undefined : this.resources.get(kind)?.get(String(id));
-    if (!resource) return;
-    for (const { pointer, value } of sets) writePointer(resource.body, pointer, clone(value));
-  }
-
   /** Give the resources of some collections a lifecycle. Throws when a collection is not one that Folly keeps resources for. */
   useBehaviors(behaviors: ResourceBehavior[]): void {
     for (const behavior of behaviors) this.seedBodies.set(behavior.name, behavior.seed.map((item) => clone(item.body)));
@@ -426,12 +406,6 @@ export class ResourceStore {
       }
       this.behaviors.set(kind, behavior);
     }
-  }
-
-  /** The operation creates, reads, changes, or deletes resources that have a lifecycle. */
-  usesBehavior(spec: string, op: IHttpOperation): boolean {
-    const found = this.roleOf(spec, op);
-    return found !== undefined && this.behaviors.has(found.kind);
   }
 
   /**
@@ -586,7 +560,7 @@ export class ResourceStore {
 
     if (role === 'create') {
       if (!isObj(response.body) || response.statusCode !== kind.createStatus) return undefined;
-      const behavior = options.scenario ? undefined : (options.behavior ?? this.behaviors.get(kind));
+      const behavior = options.behavior ?? this.behaviors.get(kind);
       if (behavior && this.parentMissing(kind, request)) return { notFound: true };
       const idProperty = kind.idProperty as string;
       const createBase = clone(response.body);
@@ -656,10 +630,9 @@ export class ResourceStore {
     const id = extractPathParams(op.path, request.url.path)[kind.idParam];
     const resource = id === undefined ? undefined : store.get(id);
     // A deleted resource is gone, except when the spec has a deleted state: then a read returns the resource with that state.
-    const gone = (resource?.deleted && !options.scenario && (!kind.deleteState || role !== 'read')) || resource?.gone;
-    const behavior = options.scenario ? undefined : (resource?.behavior ?? this.behaviors.get(kind));
+    const gone = (resource?.deleted && (!kind.deleteState || role !== 'read')) || resource?.gone;
+    const behavior = resource?.behavior ?? this.behaviors.get(kind);
     if (!resource || gone) {
-      if (options.scenario) return undefined;
       return { notFound: true, ...(resource?.gone && behavior?.gone?.errorCode ? { errorCode: behavior.gone.errorCode } : {}) };
     }
     // The state after the reads that are due. A read, a delete, and a change all see this state.

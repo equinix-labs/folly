@@ -1,26 +1,30 @@
-# Scenarios for the upstream acceptance test TestAccCloudRouterCreateOnlyRequiredParameters_PFCR.
-# The values in `inputs` are the values of that test. Folly checks that the provider sends them.
+# Configuration for the upstream acceptance test TestAccCloudRouterCreateOnlyRequiredParameters_PFCR.
+# The provider waits at least 30 seconds before it polls, so the states change after one read.
 specs: ../../specs
 
-flows:
-  - name: auth
-    flow: ../../flows/common/authenticate.arazzo.yaml
-    workflow: authenticate
+tokens:
+  - operation: POST /oauth2/v1/token
+requireToken: true
+
+resources:
+  # The metros that the tests use. The cloud router gets its region and metro name from here.
+  - name: metro
+    key: code
+    seed:
+      - body: { code: AM, name: Amsterdam, region: EMEA }
+      - body: { code: SV, name: Silicon Valley, region: AMER }
 
   - name: cloud-router
-    flow: ../../flows/fabric-cloud-router.arazzo.yaml
-    workflow: terraformAcceptanceCycle
-    auth: auth
-    inputs:
-      name: fcr_acctest_PFCR
-      newName: fcr_update_PFCR
-      packageCode: STANDARD
-      metroCode: SV
-      projectId: 33ec651f-cc99-48e0-94d3-47466899cdc7
-      accountNumber: 201257
-      notificationEmails: [test@equinix.com, test1@equinix.com]
-    loops:
-      provisionCloudRouter.waitProvisioned: { iterations: 2 }
-      updateCloudRouterName.waitReady: { iterations: 0 }
-      updateCloudRouterName.waitUpdated: { duration: 25s }
-      deprovisionCloudRouter.waitDeprovisioned: { iterations: 1 }
+    collection: POST /fabric/v4/routers
+    onCreate: { state: PROVISIONING }
+    compute:
+      - at: /location
+        lookup: metroCode
+        seeds: metro
+        by: code
+        copy: { region: /region, metroName: /name }
+    lifecycle:
+      PROVISIONING:   { after: { reads: 1 }, to: PROVISIONED }
+      PROVISIONED:    { onUpdate: REPROVISIONING, onDelete: DEPROVISIONING }
+      REPROVISIONING: { after: { reads: 1 }, to: PROVISIONED }
+      DEPROVISIONING: { after: { reads: 1 }, to: DEPROVISIONED }
